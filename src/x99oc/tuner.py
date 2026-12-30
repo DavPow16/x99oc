@@ -77,8 +77,13 @@ def next_step(plan: Plan, history: list[dict], cores: int = 8) -> Step | Done:
     screened = [(h["ratio"], h["offset_mv"]) for h in passed if h["stage"] != "validate"]
 
     def bad(ratio: int, offset: int) -> bool:
-        """A failure also rules out higher ratios at the same or a lower voltage."""
-        return any(ratio >= r and offset <= o for r, o in failed)
+        """A failure also rules out higher ratios at the same or a lower voltage.
+
+        A clock that did not hold rules them out at any voltage: more draws more.
+        """
+        return any(ratio >= r and offset <= o for r, o in failed) or any(
+            ratio >= h["ratio"] for h in tried if h["result"] == "unreached"
+        )
 
     ratio_goal = plan.goal == "ratio"
     ceiling = 0 if plan.goal == "undervolt" else plan.offset_limit_mv
@@ -86,6 +91,8 @@ def next_step(plan: Plan, history: list[dict], cores: int = 8) -> Step | Done:
         for offset in range(plan.start_offset_mv, ceiling + 1, STEP_MV):
             if not bad(plan.ratio, offset):
                 return Step("baseline", plan.ratio, offset)
+        if any(h["result"] == "unreached" for h in tried):
+            return Done(None, "the clock did not hold the starting ratio under load")
         return Done(None, "the starting point failed at every voltage allowed")
     if plan.goal == "cores":
         return _next_tier(plan, tried, cores)
@@ -161,7 +168,10 @@ def _next_tier(plan: Plan, tried: list[dict], cores: int) -> Step | Done:
         if max(ratios) == plan.ratio:
             break
         for extra in range(offset, plan.offset_limit_mv + 1, STEP_MV):
-            if not any(h["ratios"] == ratios and extra <= h["offset_mv"] for h in validations):
+            if not any(
+                h["ratios"] == ratios and (h["result"] == "unreached" or extra <= h["offset_mv"])
+                for h in validations
+            ):
                 return Step("validate", max(ratios), extra, ratios)
     return Done(None, "nothing above the all-core ratio passed for fewer cores")
 
@@ -506,6 +516,13 @@ class Tuner:
                 if low:
                     cases = " and ".join(map(str, low))
                     return "unreached", f"clock too low with {cases} cores loaded", clocks
+            else:
+                # A CPU that holds itself back under all-core load was not tested at
+                # this ratio, however long it survived.
+                ratio = step.ratios[-1] if step.ratios else step.ratio
+                mhz = status["avg_mhz"]
+                if mhz < ratio * 100 - watchdog.CLOCK_TOLERANCE_MHZ:
+                    return "unreached", f"ran at {mhz} MHz on average, not {ratio}x", clocks
             return "pass", None, clocks
         if status["state"] == "stopped":
             return "stopped", None, clocks

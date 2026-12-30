@@ -203,6 +203,31 @@ def test_a_clock_that_stays_low_under_light_load_is_unreached(rig, hw):
     assert record["result"] is None
 
 
+def test_a_clock_that_did_not_hold_gets_no_more_voltage():
+    def outcome(step):
+        return "unreached" if step.ratio == 41 and step.stage == "validate" else "pass"
+
+    done, tried = search(ratio_plan(max_ratio=41), outcome)
+    assert done.result == (40, 0)
+    assert tried[-2:] == [("validate", 41, 0), ("validate", 40, 0)]
+
+
+def test_a_pass_below_the_ratio_does_not_count(rig, monkeypatch):
+    run = watchdog.run
+
+    def throttled(*args, **kwargs):
+        status = run(*args, **kwargs)
+        status["avg_mhz"] = min(status["avg_mhz"], 4000)
+        return status
+
+    monkeypatch.setattr(watchdog, "run", throttled)
+    rig.tuner().start(ratio_plan(offset_limit_mv=10))
+    record = rig.run_until_over()
+    assert results(record)[1] == (41, 0, "unreached")
+    assert record["result"] == [40, 0]
+    assert [h["offset_mv"] for h in record["history"] if h["ratio"] == 41] == [0]
+
+
 def test_stopped_entries_are_ignored():
     history = [{"stage": "baseline", "ratio": 40, "offset_mv": 0, "result": "stopped"}]
     assert next_step(ratio_plan(), history) == Step("baseline", 40, 0)
