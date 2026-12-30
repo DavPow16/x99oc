@@ -193,10 +193,14 @@ def boot(
     def action() -> None:
         try:
             if saved.ratios or any(voltages.values()):
-                apply(hw, Request(saved.ratios, **voltages), paths, cfg.limits)
+                request = Request(saved.ratios, **voltages)
+                apply(hw, request, paths, cfg.limits, observe=print)  # for the journal
             set_power(hw, saved.power(), paths)
         except Exception:
             revert(hw, paths)
+            # The machine stayed up and is back at stock, so the next boot may try again.
+            # If the revert fails too, the marker stays.
+            guard.clear(paths)
             raise
 
     if not guard.guarded(hw, action, paths):

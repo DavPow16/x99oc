@@ -1,4 +1,5 @@
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -76,6 +77,22 @@ def test_a_failed_boot_apply_reverts(hw, paths, boot_service):
     assert paths.pending.exists()
 
 
+def test_a_failed_apply_is_tried_again_next_boot(hw, paths, boot_service):
+    apply(hw, Request([39]), paths)
+    boot_service.install()
+    guard.confirm(hw, paths)
+    reboot(hw, paths, "boot-2")
+    hw.ignore_new_ratios = True
+    hw.active_ratios = [35] * 8
+    with pytest.raises(X99Error):
+        boot(hw, paths, boot_service)
+    assert not paths.pending.exists()
+
+    reboot(hw, paths, "boot-3")
+    hw.ignore_new_ratios = False
+    assert boot(hw, paths, boot_service) == "applied"
+
+
 def test_install_that_does_not_apply_is_undone(hw, paths, boot_service):
     apply(hw, Request([39]), paths)
     hw.ignore_new_ratios = True
@@ -130,3 +147,10 @@ def test_values_at_the_limits_apply_at_boot(hw, paths, boot_service, request_):
     reboot(hw, paths, "boot-2")
     assert boot(hw, paths, boot_service) == "applied"
     assert hw.domains[0] >> 8 == before
+
+
+def test_boot_unit_cannot_form_an_ordering_cycle():
+    """power-profiles-daemon is After=multi-user.target, which also wants this unit."""
+    unit = (Path(__file__).parent.parent / "packaging" / "x99oc.service").read_text()
+    for line in ("DefaultDependencies=no", "Conflicts=shutdown.target", "Before=shutdown.target"):
+        assert line in unit.splitlines()
