@@ -184,6 +184,10 @@ def boot(
     require_root_owned: bool = True,
 ) -> str:
     """Apply the saved settings. Return what happened, for the journal."""
+    from . import tuner  # which imports this module
+
+    if tuner.active(paths):
+        return "a tuning run is active; nothing applied"
     saved = read(path, require_root_owned)
     if saved is None:
         return "no saved settings"

@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from typing import IO, Protocol
 
-from . import config, cpu, mailbox, power, service, watchdog
+from . import config, cpu, mailbox, power, service, tuner, watchdog
 from .apply import APERF, MPERF, Request, apply, revert, set_power
 from .errors import UnsupportedError, ValidationError, X99Error
 from .guard import BOOT_ID
@@ -48,6 +48,11 @@ class SystemdStress:
 
     def status(self) -> dict | None:
         return watchdog.read_status(self.paths, self.hw.read(BOOT_ID))
+
+
+class Tuning(Protocol):
+    def start(self, plan: tuner.Plan) -> None: ...
+    def cancel(self) -> None: ...
 
 
 def running_services() -> list[str]:
@@ -101,6 +106,7 @@ class Helper:
         services: Callable[[], list[str]] = running_services,
         load_config: Callable[[], config.Config] = config.load,
         boot_service: service.Service | None = None,
+        tuning: Tuning | None = None,
     ):
         self.hw = hw
         self.paths = paths
@@ -108,6 +114,9 @@ class Helper:
         self.services = services
         self.load_config = load_config
         self.service = boot_service or service.Service(hw, paths, service.SystemdUnits())
+        self.tuning = tuning or tuner.Tuner(
+            hw, watchdog.LinuxSystem(), tuner.SystemdControl(), self.service, paths, load_config
+        )
         self._counters: dict[int, tuple[int, int]] = {}
         self.operations = {
             "status": self.status,
@@ -118,6 +127,7 @@ class Helper:
             "stress-stop": self.stress_stop,
             "install-service": self.install_service,
             "remove-service": self.remove_service,
+            "tune-start": self.tune_start,
         }
 
     def call(self, op: object, args: object) -> object:
@@ -138,6 +148,11 @@ class Helper:
                 "unreached": watchdog.describe_unreached(last),
             }
         result["stress"] = {"active": self.stress.active(), "last": last}
+        try:
+            record, damaged = tuner.load(self.paths), None
+        except X99Error as e:
+            record, damaged = None, str(e)
+        result["tune"] = {"active": tuner.active(self.paths), "record": record, "error": damaged}
         if _flag(args, "full"):
             result["system"] = self._system()
         return result
@@ -229,6 +244,8 @@ class Helper:
     # Changing
 
     def _refuse_during_stress(self) -> None:
+        if tuner.active(self.paths):
+            raise X99Error("auto tuning is running; stop it first")
         if self.stress.active():
             raise X99Error("a stress test is running; stop it first")
 
@@ -281,6 +298,7 @@ class Helper:
 
     def revert(self, args: object) -> dict:
         _only(args)
+        self.tuning.cancel()
         if self.stress.active():
             self.stress.stop()
         return {"reverted": revert(self.hw, self.paths)}
@@ -293,12 +311,16 @@ class Helper:
         test = _text(args, "test") or "all"
         if test not in watchdog.TESTS:
             raise ValidationError(f"test must be one of {tuple(watchdog.TESTS)}")
+        if tuner.active(self.paths):
+            raise X99Error("auto tuning is running; stop it first")
         self.stress.start(minutes, _number(args, "max_temp", int), test)
         return {}
 
     def stress_stop(self, args: object) -> dict:
         _only(args)
-        self.stress.stop()
+        self.tuning.cancel()
+        if self.stress.active():
+            self.stress.stop()
         return {}
 
     def install_service(self, args: object) -> dict:
@@ -307,6 +329,20 @@ class Helper:
         if not cpu.detect(self.hw).tested and not _flag(args, "experimental_ok"):
             raise UnsupportedError("untested hardware: confirm that this is experimental")
         self.service.install()
+        return {}
+
+    def tune_start(self, args: object) -> dict:
+        numbers = ("ratio", "max_ratio", "offset_limit_mv", "max_temp", "max_hours", "max_crashes")
+        args = _only(args, "goal", *numbers, "save", "experimental_ok")
+        self._refuse_during_stress()
+        if not cpu.detect(self.hw).tested and not _flag(args, "experimental_ok"):
+            raise UnsupportedError("untested hardware: confirm that this is experimental")
+        values = {name: _number(args, name, int) for name in numbers}
+        missing = [name for name, value in values.items() if value is None]
+        if missing:
+            raise ValidationError(f"missing: {', '.join(missing)}")
+        plan = tuner.Plan(_text(args, "goal"), save=bool(_flag(args, "save")), **values)
+        self.tuning.start(plan)
         return {}
 
     def remove_service(self, args: object) -> dict:
@@ -349,8 +385,12 @@ def main() -> None:
 
 
 def stop_main() -> None:
-    """Ends a stress test and does nothing else. Arguments are ignored."""
-    watchdog.stop()
+    """Ends a tuning run or stress test and does nothing else. Arguments are ignored."""
+    try:
+        tuner.linux_tuner(LinuxHardware()).cancel()
+    finally:
+        if watchdog.is_active():
+            watchdog.stop()
 
 
 if __name__ == "__main__":

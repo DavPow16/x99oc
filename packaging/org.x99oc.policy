@@ -13,8 +13,8 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/x99oc/x99oc-helper</annotate>
   </action>
   <action id="org.x99oc.stress-stop">
-    <description>Stop the CPU stress test</description>
-    <message>Authentication is required to stop the CPU stress test</message>
+    <description>Stop the CPU stress test or auto tuning</description>
+    <message>Authentication is required to stop the CPU stress test or auto tuning</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>

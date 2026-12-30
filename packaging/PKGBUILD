@@ -22,7 +22,8 @@ build() {
 package() {
     python -m installer --destdir="$pkgdir" "$srcdir"/build-tree/dist/*.whl
     install -Dm755 -t "$pkgdir/usr/lib/x99oc" \
-        "$startdir/x99oc-helper" "$startdir/x99oc-stress-stop" "$startdir/x99oc-boot"
+        "$startdir/x99oc-helper" "$startdir/x99oc-stress-stop" "$startdir/x99oc-boot" \
+        "$startdir/x99oc-tune"
     install -Dm644 -t "$pkgdir/usr/lib/systemd/system" "$startdir"/x99oc*.service \
         "$startdir/x99oc-confirm.timer"
     install -Dm644 -t "$pkgdir/usr/share/polkit-1/actions" "$startdir/org.x99oc.policy"

@@ -27,6 +27,7 @@ from .hw import Hardware, LinuxHardware
 from .state import Paths, locked, write_durably
 
 UNIT = "x99oc-stress"
+TUNE_UNIT = "x99oc-tune"  # runs `run` in its own process
 PRESETS_MIN = (1, 10, 60)
 # Each phase runs for the whole preset. Only stressors that check their results are used:
 # stress-ng's --cache does not, and --memcpy stays inside L1. stream's arrays exceed L3,
@@ -60,6 +61,10 @@ MACHINE_CHECK = re.compile(
 )
 
 
+class Unstable(X99Error):
+    """The settings under test failed, as opposed to the test itself."""
+
+
 class Process(Protocol):
     def poll(self) -> int | None: ...
     def kill(self) -> None: ...
@@ -86,12 +91,15 @@ class System(Protocol):
 def kill_unit_processes(
     membership: Path = Path("/proc/self/cgroup"), root: Path = Path("/sys/fs/cgroup")
 ) -> None:
-    """Kill every other process in the watchdog unit. Does nothing outside the unit."""
+    """Kill every other process in the watchdog or tuner unit. Does nothing outside them."""
     path = membership.read_text().strip().rpartition("::")[2]
-    unit, found, _ = path.partition(f"/{UNIT}.service")
-    if not found:
+    for name in (UNIT, TUNE_UNIT):
+        unit, found, _ = path.partition(f"/{name}.service")
+        if found:
+            break
+    else:
         return
-    for procs in (root / f"{unit}/{UNIT}.service".lstrip("/")).rglob("cgroup.procs"):
+    for procs in (root / f"{unit}/{name}.service".lstrip("/")).rglob("cgroup.procs"):
         for pid in map(int, procs.read_text().split()):
             if pid != os.getpid():
                 try:
@@ -349,7 +357,7 @@ def run(
                 status |= {"elapsed_s": round(total + elapsed), "temp_c": now}
                 status["peak_c"] = max(status["peak_c"], now)
                 if now >= limit:
-                    raise X99Error(f"temperature reached {now} C (limit {limit} C)")
+                    raise Unstable(f"temperature reached {now} C (limit {limit} C)")
                 code = process.poll()
                 # Sample the clock only while the load is still running.
                 if code is None and (loaded or phase == TESTS[test][0]):
@@ -365,21 +373,21 @@ def run(
                         status["avg_mhz"] = round(mean(steady or [m for _, m in clocks]))
                 errors = [x for x in system.kernel_lines(mark) if MACHINE_CHECK.search(x)]
                 if errors:
-                    raise X99Error(f"machine check: {errors[0]}")
+                    raise Unstable(f"machine check: {errors[0]}")
                 output = log.read_text(errors="replace") if log.exists() else ""
                 if "fail:" in output:
                     line = next(x for x in output.splitlines() if "fail:" in x)
-                    raise X99Error(f"stress-ng reported a failure: {line.strip()}")
+                    raise Unstable(f"stress-ng reported a failure: {line.strip()}")
                 if code is not None:
                     if stop_requested():
                         status["state"] = "stopped"
                     elif code != 0:
-                        raise X99Error(f"stress-ng failed with exit code {code}")
+                        raise Unstable(f"stress-ng failed with exit code {code}")
                     elif elapsed < duration - min(5, duration / 2):
-                        raise X99Error(f"stress-ng ended early, after {elapsed:.0f} s")
+                        raise Unstable(f"stress-ng ended early, after {elapsed:.0f} s")
                     break
                 if elapsed > duration + 60:
-                    raise X99Error("stress-ng did not stop on time")
+                    raise Unstable("stress-ng did not stop on time")
                 write_status(paths, status)
             process.kill()  # also ends workers that outlived the parent
             total += hw.monotonic() - start
@@ -392,6 +400,7 @@ def run(
         if process:
             process.kill()
         status |= {"state": "aborted", "reason": str(e), "revert": _try_revert(hw, paths)}
+        status["unstable"] = isinstance(e, Unstable)
     finally:
         if process:
             process.kill()

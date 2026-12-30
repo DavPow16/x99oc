@@ -1,6 +1,6 @@
 """The main window."""
 
-from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -115,6 +116,7 @@ class MainWindow(QMainWindow):
         self.polling = False
         self.changing = False
         self.stress_active = False
+        self.tune_active = False
         self.last_test: dict | None = None
         self.setWindowTitle("x99oc")
 
@@ -129,6 +131,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._overclock_tab(), "Overclock")
         self.tabs.addTab(self._governor_tab(), "Governor")
         self.tabs.addTab(self._stress_tab(), "Stress test")
+        self.tabs.addTab(self._tune_tab(), "Auto tune")
         self.tabs.addTab(self._boot_tab(), "At boot")
         layout.addWidget(self.tabs)
         bottom = QHBoxLayout()
@@ -271,6 +274,64 @@ class MainWindow(QMainWindow):
         layout.addStretch()
         return page
 
+    def _tune_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        form = QFormLayout()
+        self.goal = QComboBox()
+        self.goal.addItem("Highest all-core ratio", "ratio")
+        self.goal.addItem("Lowest core voltage at one ratio", "undervolt")
+        self.tune_ratio = QSpinBox(suffix="x")
+        self.tune_max_ratio = QSpinBox(suffix="x")
+        self.tune_offset = QSpinBox(singleStep=10, suffix=" mV")
+        self.tune_temp = QSpinBox(minimum=30, maximum=HIGHEST_LIMIT_C, suffix=" °C")
+        self.tune_temp.setValue(DEFAULT_LIMIT_C)
+        self.tune_hours = QSpinBox(minimum=1, maximum=72, suffix=" h")
+        self.tune_hours.setValue(24)
+        self.tune_crashes = QSpinBox(minimum=1, maximum=20)
+        self.tune_crashes.setValue(6)
+        self.tune_save = QCheckBox("Apply the result at every boot")
+        self.ratio_label, self.offset_label = QLabel(), QLabel()
+        form.addRow("Goal", self.goal)
+        form.addRow(self.ratio_label, self.tune_ratio)
+        form.addRow("Highest ratio to try", self.tune_max_ratio)
+        form.addRow(self.offset_label, self.tune_offset)
+        form.addRow("Abort and revert at", self.tune_temp)
+        form.addRow("Time limit", self.tune_hours)
+        form.addRow("Crash limit", self.tune_crashes)
+        form.addRow("", self.tune_save)
+        layout.addLayout(form)
+        self.goal.currentIndexChanged.connect(self._goal_changed)
+        row = QHBoxLayout()
+        self.tune_button = QPushButton("Start")
+        self.tune_button.clicked.connect(self._start_tune)
+        self.tune_stop_button = QPushButton("Stop")
+        self.tune_stop_button.clicked.connect(self._stop_tune)
+        row.addWidget(self.tune_button)
+        row.addWidget(self.tune_stop_button)
+        layout.addLayout(row)
+        self.tune_text = label("No tuning run recorded.")
+        self.tune_text.setAlignment(Qt.AlignmentFlag.AlignTop)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.tune_text)
+        layout.addWidget(scroll, 1)
+        self._goal_changed()
+        return page
+
+    def _goal_changed(self) -> None:
+        ratio = self.goal.currentData() == "ratio"
+        self.ratio_label.setText("Known-good ratio to start from" if ratio else "Ratio")
+        self.offset_label.setText("Highest voltage offset" if ratio else "Lowest voltage offset")
+        self.tune_max_ratio.setEnabled(ratio)
+        limits = self.system["limits"] if self.system else {}
+        if ratio:
+            self.tune_offset.setRange(0, int(limits.get("offset_max_mv", 150)))
+            self.tune_offset.setValue(30)
+        else:
+            self.tune_offset.setRange(int(limits.get("offset_min_mv", -150)), -10)
+            self.tune_offset.setValue(-100)
+
     def _boot_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -319,6 +380,7 @@ class MainWindow(QMainWindow):
             self._show_system(first)
         self._show_telemetry(result["telemetry"])
         self._show_stress(result["stress"])
+        self._show_tune(result["tune"])
 
     def _show_telemetry(self, data: dict) -> None:
         clocks = data["busy_mhz"]
@@ -352,6 +414,7 @@ class MainWindow(QMainWindow):
         if first:
             self.message.setText("Ready.")
             self._build_ratios()
+            self._build_tune()
         self._show_overclock(info)
         self._show_power(s["power"])
         self._show_boot(s["service"])
@@ -381,6 +444,68 @@ class MainWindow(QMainWindow):
         self.banner.setText("\n".join(notes))
         self.banner.setVisible(bool(notes))
         self._enable()
+
+    def _build_tune(self) -> None:
+        s = self.system
+        top = max(s["stock_ratios"]) + s["limits"]["ratios_above_stock"]
+        for spin in (self.tune_ratio, self.tune_max_ratio):
+            spin.setRange(s["cpu"]["base_ratio"], top)
+        now = s["ratios"][-1]  # the all-core ratio
+        self.tune_ratio.setValue(now)
+        self.tune_max_ratio.setValue(min(now + 2, top))
+        self._goal_changed()
+
+    def _show_tune(self, data: dict) -> None:
+        ended = self.tune_active and not data["active"]
+        self.tune_active = data["active"]
+        record = data["record"]
+        if data["error"]:
+            self.tune_text.setText(data["error"])
+        elif record:
+            lines = [f"State: {record['state']}"]
+            if record["reason"]:
+                lines.append(f"Reason: {record['reason']}")
+            if record["result"]:
+                ratio, offset = record["result"]
+                lines.append(f"Result: {ratio}x with {offset:+d} mV core offset")
+            if record["recovery"]:
+                lines.append(f"Crash recovery: {record['recovery']}")
+            for n, h in enumerate(record["history"], 1):
+                line = f"{n}. {h['stage']} {h['ratio']}x {h['offset_mv']:+d} mV: {h['result']}"
+                lines.append(line + (f" ({h['reason']})" if h["reason"] else ""))
+            self.tune_text.setText("\n".join(lines))
+        self._enable()
+        if ended:
+            self.message.setText(f"Tuning {record['state'] if record else 'ended'}.")
+            self.refresh()
+
+    def _start_tune(self) -> None:
+        args = {
+            "goal": self.goal.currentData(),
+            "ratio": self.tune_ratio.value(),
+            "max_ratio": self.tune_max_ratio.value(),
+            "offset_limit_mv": self.tune_offset.value(),
+            "max_temp": self.tune_temp.value(),
+            "max_hours": self.tune_hours.value(),
+            "max_crashes": self.tune_crashes.value(),
+            "save": self.tune_save.isChecked(),
+        }
+        text = (
+            "Auto tuning pushes until the test fails, and can crash or hang the computer on "
+            "purpose. Unsaved work can be lost and files damaged, so close everything first. "
+            "It takes hours and carries on by itself after a reboot.\n\n"
+            "A hang may need you to press reset. A passed result is not a guarantee of "
+            "stability."
+        )
+        if not self.system["cpu"]["tested"]:
+            text += "\n\nThis hardware is untested, so this is experimental."
+            args["experimental_ok"] = True
+        if self.ask("Start auto tuning", text + "\n\nStart?"):
+            self._change("tune-start", args, "Auto tuning started.")
+
+    def _stop_tune(self) -> None:
+        self.message.setText("Stopping...")
+        self.client.stop_stress(lambda _, error: self.message.setText(error or "Tuning stopped."))
 
     def _build_ratios(self) -> None:
         for n, current in enumerate(self.system["ratios"], 1):
@@ -494,14 +619,17 @@ class MainWindow(QMainWindow):
     def _enable(self) -> None:
         ready = self.system is not None and self.client.alive and not self.changing
         unlocked = ready and not self.system["cpu"]["lock_reason"]
-        idle = not self.stress_active
+        idle = not self.stress_active and not self.tune_active
         self.apply_button.setEnabled(bool(unlocked and idle))
         self.power_button.setEnabled(bool(ready and idle and not self.defer.isChecked()))
         self.revert_button.setEnabled(bool(ready))
         self.install_button.setEnabled(bool(ready and idle))
         self.remove_button.setEnabled(bool(ready and idle and self.system["service"]["installed"]))
         self.start_button.setEnabled(bool(ready and idle))
-        self.stop_button.setEnabled(bool(self.system and self.stress_active))
+        stressing = self.stress_active and not self.tune_active
+        self.stop_button.setEnabled(bool(self.system and stressing))
+        self.tune_button.setEnabled(bool(unlocked and idle))
+        self.tune_stop_button.setEnabled(bool(self.system and self.tune_active))
 
     def ask(self, title: str, text: str) -> bool:
         return QMessageBox.question(self, title, text) == QMessageBox.StandardButton.Yes

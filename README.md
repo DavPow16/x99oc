@@ -31,6 +31,8 @@ crashed after 57, and 42x caused a kernel panic. Your chip will differ.
 - Stress test (CPU, cache and memory, then one or a few cores at a time) that aborts and reverts on high
   temperature, a verification failure or a machine check
 - Apply at boot and after resume, with a boot-loop guard
+- Auto tune: searches for the highest all-core ratio or the lowest core voltage offset,
+  and carries on after crashes (new, never run on real hardware)
 - "Revert to stock" restores the values captured before the first change since boot
 
 ## Requirements
@@ -66,6 +68,17 @@ To remove it: `sudo pacman -R x99oc`. Settings in `/etc/x99oc.conf` and
 The kernel logs `Write to unrecognized MSR 0x150 ... CPU_OUT_OF_SPEC` when the
 tool runs. That is expected.
 
+## Auto tune
+
+It raises the ratio (adding voltage offset only after a failure), or lowers the
+offset at one ratio, testing each point for 10 minutes per phase and the winner
+for 60. It **crashes the computer on purpose**: save your work and close everything.
+
+It carries on by itself after a reboot, without a login, and stops after two crashes
+in a row, 6 crashes or 24 hours. While it runs it sets the kernel to reboot after a
+panic and tries to arm the hardware watchdog. A hang may still need the reset button.
+Stop it from the app, or boot with `x99oc.off`.
+
 ## Configuration
 
 Optional, in `/etc/x99oc.conf`, owned by root and writable only by root:
@@ -88,6 +101,7 @@ The app manages a `[service]` section in the same file.
 
 ## What has not been verified
 
+- Auto tune, including whether the hardware watchdog resets a hung machine
 - Reapplying after suspend and resume
 - Stress test aborts caused by a verification failure or machine check
 - Cache voltage offsets, and any override or target voltage

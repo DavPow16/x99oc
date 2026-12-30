@@ -155,3 +155,26 @@ def test_applied_offset_stays_visible(app, window):
     assert "Core voltage: offset -20 mV" in window.now_set.text()
     assert window.now_set.isEnabled()
     assert window.core_voltage.offset.value() == -20
+
+
+def test_auto_tune_start_and_stop(app, window):
+    asked = []
+    window.ask = lambda title, text: asked.append(text) or True
+    assert window.tune_ratio.value() == window.system["ratios"][-1]
+    window.tune_button.click()
+    wait(app, lambda: window.client.idle and not window.changing)
+    wait(app, lambda: window.tune_active)
+    assert "crash" in asked[0]
+    assert not window.apply_button.isEnabled() and not window.start_button.isEnabled()
+    assert window.tune_stop_button.isEnabled()
+    window.tune_stop_button.click()
+
+    def stopped():
+        if not window.tune_active and window.client.idle and not window.changing:
+            return True
+        window.poll()
+        return False
+
+    wait(app, stopped)
+    assert "stopped by the user" in window.tune_text.text()
+    assert window.apply_button.isEnabled()

@@ -10,6 +10,7 @@ from contextlib import contextmanager
 
 from . import cpu, mailbox, power
 from .errors import UnsupportedError
+from .limits import Limits
 
 STOCK_RATIOS = 0x2323232323242626
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
@@ -97,6 +98,8 @@ class FakeHardware:
                 f"physical id\t: 0\ncpu cores\t: {self.cores}\n\n"
                 for c in self.cpus()
             )
+        if path == "/proc/cmdline":
+            return "quiet"
         if path == BOOT_ID:
             return self.boot_id
         if path.endswith("cpuinfo_max_freq"):
@@ -285,6 +288,83 @@ class FakeUnits:
 
     def disable(self) -> None:
         self.is_enabled = False
+
+
+class FakeControl:
+    """Stands in for systemd during auto tuning."""
+
+    def __init__(self):
+        self.enabled = False
+        self.stopping = False  # the computer is shutting down
+        self.recovery = False
+
+    def enable(self) -> None:
+        self.enabled = True
+
+    def disable(self) -> None:
+        self.enabled = False
+
+    def stop_unit(self) -> None:
+        pass
+
+    def shutting_down(self) -> bool:
+        return self.stopping
+
+    def prepare_recovery(self) -> str:
+        self.recovery = True
+        return "fake recovery"
+
+    def restore_recovery(self) -> None:
+        self.recovery = False
+
+
+class FakeTuning:
+    """For the GUI: the real search, with one made-up result every few seconds.
+
+    Ratios above 40 need 10 mV of offset for each step, and undervolts below -40 mV fail.
+    """
+
+    STEP_S = 3
+
+    def __init__(self, hw: FakeHardware, paths):
+        self.hw = hw
+        self.paths = paths
+        self.since = 0.0
+
+    def start(self, plan) -> None:
+        from . import tuner
+
+        tuner.validate(plan, self.hw, Limits(), self.paths)
+        tuner.save(self.paths, tuner.new_record(self.hw, plan, time.time()))
+        self.since = time.monotonic()
+
+    def cancel(self) -> None:
+        from . import tuner
+
+        if tuner.active(self.paths):
+            record = tuner.load(self.paths)
+            record |= {"state": "stopped", "reason": "stopped by the user"}
+            tuner.save(self.paths, record)
+
+    def advance(self) -> None:
+        from . import tuner
+
+        if not tuner.active(self.paths) or time.monotonic() - self.since < self.STEP_S:
+            return
+        self.since = time.monotonic()
+        record = tuner.load(self.paths)
+        history = record["history"]
+        if history and history[-1]["result"] == "running":
+            entry = history[-1]
+            needed = max((entry["ratio"] - 40) * 10, -40)
+            entry["result"] = "pass" if entry["offset_mv"] >= needed else "fail"
+        step = tuner.next_step(tuner.Plan(**record["plan"]), history)
+        if isinstance(step, tuner.Done):
+            record |= {"state": "done", "reason": step.reason, "result": step.result}
+        else:
+            entry = {"stage": step.stage, "ratio": step.ratio, "offset_mv": step.offset_mv}
+            history.append(entry | {"result": "running", "reason": None})
+        tuner.save(self.paths, record)
 
 
 def fake_service(hw: FakeHardware, paths):

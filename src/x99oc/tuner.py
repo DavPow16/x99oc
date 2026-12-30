@@ -1,0 +1,534 @@
+"""Auto tuning: search for the highest ratio or the lowest core voltage, across crashes.
+
+The plan and the history of tried points are written to disk before each point is
+applied, and the next point is worked out from them alone, so that a run carries
+on after a crash. Voltages are offsets only.
+"""
+
+import argparse
+import json
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Protocol
+
+from . import config, cpu, guard, service, watchdog
+from .apply import Request, apply, revert, set_power
+from .errors import ApplyError, ValidationError, X99Error
+from .hw import Hardware, LinuxHardware
+from .limits import Limits, VoltageRequest, check_ratios
+from .state import Paths, load_stock, write_durably
+
+UNIT = watchdog.TUNE_UNIT
+GOALS = ("ratio", "undervolt")
+STEP_MV = 10
+MARGIN_MV = 10  # undervolt: stay this far above the lowest offset that passed a screen
+SCREEN_MIN = 10
+VALIDATE_MIN = 60
+TEST = "both"  # CPU, then cache and memory
+BOOT_WAIT_S = 120
+APPLY_ATTEMPTS = service.ATTEMPTS
+CMDLINE = "/proc/cmdline"
+BOARD = "/sys/class/dmi/id/board_name"
+
+
+@dataclass
+class Plan:
+    goal: str
+    ratio: int  # ratio goal: the known-good start. undervolt goal: the fixed ratio
+    max_ratio: int  # ratio goal only
+    offset_limit_mv: int  # ratio goal: highest offset to add. undervolt goal: lowest to try
+    max_temp: int
+    max_hours: int = 24
+    max_crashes: int = 6
+    save: bool = False  # apply at boot if the run finds a result
+
+
+@dataclass(frozen=True)
+class Step:
+    stage: str  # "baseline", "screen" or "validate"
+    ratio: int
+    offset_mv: int
+
+    @property
+    def minutes(self) -> int:
+        return VALIDATE_MIN if self.stage == "validate" else SCREEN_MIN
+
+
+@dataclass(frozen=True)
+class Done:
+    result: tuple[int, int] | None  # ratio, offset
+    reason: str
+
+
+def next_step(plan: Plan, history: list[dict]) -> Step | Done:
+    """What to try next. Entries stopped by the user or the clock say nothing about a point."""
+    tried = [h for h in history if h["result"] in ("pass", "fail", "crash")]
+    if not tried:
+        return Step("baseline", plan.ratio, 0)
+    if tried[0]["result"] != "pass":
+        return Done(None, "the known-good starting point failed, so something else is wrong")
+    failed = [(h["ratio"], h["offset_mv"]) for h in tried if h["result"] != "pass"]
+    screened = [
+        (h["ratio"], h["offset_mv"])
+        for h in tried
+        if h["stage"] != "validate" and h["result"] == "pass"
+    ]
+
+    def bad(ratio: int, offset: int) -> bool:
+        """A failure also rules out higher ratios at the same or a lower voltage."""
+        return any(ratio >= r and offset <= o for r, o in failed)
+
+    for h in tried:
+        if h["stage"] == "validate" and h["result"] == "pass":
+            return Done((h["ratio"], h["offset_mv"]), "passed validation")
+
+    validating = any(h["stage"] == "validate" for h in tried)
+    if plan.goal == "ratio":
+        if not validating:
+            best_ratio, best_offset = max(screened)
+            if best_ratio < plan.max_ratio:
+                for offset in range(best_offset, plan.offset_limit_mv + 1, STEP_MV):
+                    if not bad(best_ratio + 1, offset):
+                        return Step("screen", best_ratio + 1, offset)
+        good = [p for p in screened if not bad(*p)]
+        if good:
+            return Step("validate", *max(good))
+    else:
+        lowest = min(offset for _, offset in screened)
+        if not validating:
+            offset = lowest - STEP_MV
+            if offset >= plan.offset_limit_mv and not bad(plan.ratio, offset):
+                return Step("screen", plan.ratio, offset)
+        for offset in range(min(lowest + MARGIN_MV, 0), 1, STEP_MV):
+            if not bad(plan.ratio, offset):
+                return Step("validate", plan.ratio, offset)
+    return Done(None, "no point passed validation")
+
+
+def validate(plan: Plan, hw: Hardware, limits: Limits, paths: Paths) -> None:
+    info = cpu.detect(hw)
+    info.require_unlocked()
+    if plan.goal not in GOALS:
+        raise ValidationError(f"goal must be one of {GOALS}")
+    stock = load_stock(paths)
+    stock_ratios = (
+        cpu.unpack_ratios(stock.ratio_low, stock.ratio_high or 0, info.cores)
+        if stock
+        else cpu.read_ratios(hw, info)
+    )
+    for ratio in (plan.ratio, plan.max_ratio):
+        check_ratios([ratio], info.cores, info.base_ratio, max(stock_ratios), limits)
+    if plan.offset_limit_mv % STEP_MV:
+        raise ValidationError(f"the offset limit must be a multiple of {STEP_MV} mV")
+    if plan.goal == "ratio":
+        if plan.max_ratio <= plan.ratio:
+            raise ValidationError("the highest ratio must be above the starting ratio")
+        if not 0 <= plan.offset_limit_mv <= limits.offset_max_mv:
+            raise ValidationError(f"the offset limit must be 0 to {limits.offset_max_mv} mV")
+    elif not limits.offset_min_mv <= plan.offset_limit_mv < 0:
+        raise ValidationError(f"the offset limit must be {limits.offset_min_mv} mV up to below 0")
+    watchdog.temperature_limit(hw, plan.max_temp)
+    if not 1 <= plan.max_hours <= 72:
+        raise ValidationError("the time limit must be 1 to 72 hours")
+    if not 1 <= plan.max_crashes <= 20:
+        raise ValidationError("the crash limit must be 1 to 20")
+
+
+# The record on disk
+
+
+def record_file(paths: Paths) -> Path:
+    return paths.state / "tune.json"
+
+
+def load(paths: Paths) -> dict | None:
+    """Raise X99Error if the record is damaged."""
+    try:
+        text = record_file(paths).read_text()
+    except FileNotFoundError:
+        return None
+    try:
+        record = json.loads(text)
+        Plan(**record["plan"])
+        record["state"], record["history"], record["boot_id"], record["started"]
+    except (ValueError, KeyError, TypeError) as e:
+        raise X99Error(f"{record_file(paths)} is damaged") from e
+    return record
+
+
+def save(paths: Paths, record: dict) -> None:
+    write_durably(record_file(paths), json.dumps(record))
+
+
+def active(paths: Paths) -> bool:
+    """A damaged record counts, so that nothing else is applied until it is dealt with."""
+    try:
+        record = load(paths)
+    except X99Error:
+        return True
+    return record is not None and record["state"] == "running"
+
+
+def new_record(hw: Hardware, plan: Plan, now: float) -> dict:
+    info = cpu.detect(hw)
+    return {
+        "state": "running",
+        "plan": asdict(plan),
+        "history": [],
+        "boot_id": hw.read(guard.BOOT_ID),
+        "started": now,
+        "cpu": info.name,
+        "cores": info.cores,
+        "board": hw.read(BOARD) if hw.exists(BOARD) else None,
+        "result": None,
+        "reason": None,
+        "recovery": None,
+    }
+
+
+# Running
+
+
+class Control(Protocol):
+    """What the tuner asks of the operating system."""
+
+    def enable(self) -> None: ...
+    def disable(self) -> None: ...
+    def stop_unit(self) -> None: ...
+    def shutting_down(self) -> bool: ...
+    def prepare_recovery(self) -> str:
+        """Make a crash or hang reboot by itself. Describe what is in place."""
+        ...
+
+    def restore_recovery(self) -> None: ...
+
+
+class SystemdControl:
+    SYSTEMCTL = "/usr/bin/systemctl"
+    BUSCTL = "/usr/bin/busctl"
+    PANIC = Path("/proc/sys/kernel/panic")
+    MANAGER = [
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "RuntimeWatchdogUSec",
+    ]
+    PREVIOUS = Path("/run/x99oc/recovery.json")
+
+    def _run(self, *command: str, timeout: int = 20) -> str:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        if result.returncode:
+            raise X99Error(f"{' '.join(command[:2])} failed: {result.stderr.strip()}")
+        return result.stdout.strip()
+
+    def enable(self) -> None:
+        self._run(self.SYSTEMCTL, "enable", UNIT)
+        self._run(self.SYSTEMCTL, "start", "--no-block", UNIT)
+
+    def disable(self) -> None:
+        self._run(self.SYSTEMCTL, "disable", UNIT)
+
+    def stop_unit(self) -> None:
+        # Waits for the tuner, which may be in the middle of applying a point.
+        self._run(self.SYSTEMCTL, "stop", UNIT, timeout=120)
+
+    def shutting_down(self) -> bool:
+        command = [self.SYSTEMCTL, "is-system-running"]
+        return subprocess.run(command, capture_output=True, text=True).stdout.strip() == "stopping"
+
+    def prepare_recovery(self) -> str:
+        try:
+            if not self.PREVIOUS.exists():
+                watchdog_usec = self._run(self.BUSCTL, "get-property", *self.MANAGER).split()[-1]
+                previous = {"panic": self.PANIC.read_text().strip(), "usec": int(watchdog_usec)}
+                write_durably(self.PREVIOUS, json.dumps(previous))
+            self.PANIC.write_text("10")
+        except (OSError, ValueError, X99Error, subprocess.TimeoutExpired) as e:
+            return f"could not set up automatic reboot: {e}"
+        try:
+            # CachyOS blacklists this driver; loading it by name still works.
+            self._run("/usr/bin/modprobe", "iTCO_wdt")
+            self._run(self.BUSCTL, "set-property", *self.MANAGER, "t", "60000000")
+            if not Path("/dev/watchdog").exists():
+                raise X99Error("no /dev/watchdog")
+        except (OSError, X99Error, subprocess.TimeoutExpired) as e:
+            return f"reboots after a panic; a hang waits for a manual reset ({e})"
+        return "reboots after a panic; hardware watchdog armed (never seen to reset a hang)"
+
+    def restore_recovery(self) -> None:
+        try:
+            previous = json.loads(self.PREVIOUS.read_text())
+            self.PANIC.write_text(str(previous["panic"]))
+            self._run(self.BUSCTL, "set-property", *self.MANAGER, "t", str(previous["usec"]))
+            self.PREVIOUS.unlink()
+        except (OSError, ValueError, KeyError, X99Error, subprocess.TimeoutExpired):
+            pass  # a reboot restores both
+
+
+class Tuner:
+    def __init__(
+        self,
+        hw: Hardware,
+        system: watchdog.System,
+        control: Control,
+        boot_service: service.Service,
+        paths: Paths = Paths(),
+        load_config: Callable[[], config.Config] = config.load,
+        now: Callable[[], float] = time.time,
+        heartbeat: Callable[[], None] = lambda: None,
+        stop_requested: Callable[[], bool] = lambda: False,
+    ):
+        self.hw = hw
+        self.system = system
+        self.control = control
+        self.service = boot_service
+        self.paths = paths
+        self.load_config = load_config
+        self.now = now
+        self.heartbeat = heartbeat
+        self.stop_requested = stop_requested
+
+    # Asked for by the user
+
+    def start(self, plan: Plan) -> None:
+        if active(self.paths):
+            raise X99Error("a tuning run is already active")
+        validate(plan, self.hw, self.load_config().limits, self.paths)
+        # A crash from here on is the tuner's doing, not the saved boot settings'.
+        guard.confirm(self.hw, self.paths)
+        record = new_record(self.hw, plan, self.now())
+        save(self.paths, record)
+        try:
+            self.control.enable()
+        except X99Error as e:
+            self._close(record, "error", f"could not start: {e}")
+            raise
+
+    def cancel(self) -> None:
+        """Stop a run, whether or not its process is alive."""
+        if not active(self.paths):
+            return
+        self.control.stop_unit()  # the running tuner records the stop itself
+        if not active(self.paths):
+            return
+        try:
+            record = load(self.paths)
+        except X99Error:
+            record = None
+        revert(self.hw, self.paths)
+        self._close(record, "stopped", "stopped by the user")
+
+    # Inside the unit
+
+    def run(self) -> None:
+        try:
+            record = load(self.paths)
+        except X99Error as e:
+            self._fail(None, str(e))
+            return
+        if record is None or record["state"] != "running":
+            self.control.disable()
+            return
+        try:
+            self._run(record, Plan(**record["plan"]))
+        except Exception as e:
+            self._fail(record, str(e))
+
+    def post(self) -> None:
+        """The unit ended. If it left a run open outside a shutdown, close it."""
+        if self.control.shutting_down() or not active(self.paths):
+            return
+        try:
+            record = load(self.paths)
+        except X99Error:
+            record = None
+        self._fail(record, "the tuner ended without recording a result")
+
+    def _run(self, record: dict, plan: Plan) -> None:
+        hw = self.hw
+        if "x99oc.off" in hw.read(CMDLINE).split():
+            return self._end(record, "stopped", "x99oc.off is on the kernel command line")
+        info = cpu.detect(hw)
+        board = hw.read(BOARD) if hw.exists(BOARD) else None
+        if (info.name, info.cores, board) != (record["cpu"], record["cores"], record["board"]):
+            return self._end(record, "error", "the CPU or board is not the one the run began on")
+        boot_id = hw.read(guard.BOOT_ID)
+        rebooted = record["boot_id"] != boot_id
+        history = record["history"]
+        if history and history[-1]["result"] == "running":
+            if not rebooted:
+                return self._end(record, "error", "the tuner stopped in the middle of a test")
+            history[-1]["result"] = "crash"
+        record["boot_id"] = boot_id
+        record["recovery"] = self.control.prepare_recovery()
+        print(record["recovery"])
+        save(self.paths, record)
+        if rebooted and not self._wait(BOOT_WAIT_S):
+            return self._interrupted(record)
+        deadline = record["started"] + plan.max_hours * 3600
+        while True:
+            crashes = [h for h in history if h["result"] == "crash"]
+            if len(crashes) >= plan.max_crashes:
+                return self._end(record, "stopped", f"reached {plan.max_crashes} crashes")
+            if [h["result"] for h in history[-2:]] == ["crash", "crash"]:
+                return self._end(record, "stopped", "crashed twice in a row")
+            step = next_step(plan, history)
+            if isinstance(step, Done):
+                return self._end(record, "done", step.reason, step.result)
+            if self.now() >= deadline:
+                return self._end(record, "stopped", "reached the time limit")
+            if self.stop_requested():
+                return self._interrupted(record)
+            entry = asdict(step) | {"result": "running", "reason": None}
+            history.append(entry)
+            save(self.paths, record)  # before applying: it may be what crashes
+            print(f"{step.stage}: {step.ratio}x, offset {step.offset_mv} mV")
+            result, reason = self._try(step, plan, deadline)
+            if result == "stopped" and self.control.shutting_down():
+                return  # the entry stays "running": a reboot mid-test counts as a crash
+            entry |= {"result": result, "reason": reason}
+            save(self.paths, record)
+            print(f"{result}: {reason or ''}")
+            if result == "stopped":
+                if self.now() >= deadline:
+                    return self._end(record, "stopped", "reached the time limit")
+                return self._end(record, "stopped", "stopped by the user")
+
+    def _try(self, step: Step, plan: Plan, deadline: float) -> tuple[str, str | None]:
+        """Apply one point, test it and go back to stock. Raise if the run cannot go on."""
+
+        def interrupted() -> bool:
+            return self.stop_requested() or self.now() >= deadline
+
+        try:
+            revert(self.hw, self.paths)  # nothing set earlier may be part of the test
+            problem = self._apply(step.ratio, step.offset_mv)
+            if problem:
+                return "fail", problem
+            status = watchdog.run(
+                self.hw,
+                self.system,
+                step.minutes,
+                plan.max_temp,
+                self.paths,
+                self.heartbeat,
+                interrupted,
+                TEST,
+            )
+        finally:
+            revert(self.hw, self.paths)
+        if status["state"] == "passed":
+            return "pass", None
+        if status["state"] == "stopped":
+            return "stopped", None
+        if not status.get("unstable"):
+            raise X99Error(f"the stress test could not run: {status['reason']}")
+        return "fail", status["reason"]
+
+    def _apply(self, ratio: int, offset_mv: int) -> str | None:
+        """Return why the CPU would not take the point, or None once it has."""
+        request = Request([ratio], core=VoltageRequest(offset_mv=offset_mv))
+        for attempt in range(1, APPLY_ATTEMPTS + 1):
+            self.heartbeat()
+            try:
+                apply(self.hw, request, self.paths, self.load_config().limits)
+                return None
+            except ApplyError as e:
+                if e.step != "verify" or e.revert_errors:
+                    raise
+                if attempt == APPLY_ATTEMPTS:
+                    return str(e)
+                self._wait(service.RETRY_SECONDS)
+
+    def _wait(self, seconds: int) -> bool:
+        """Return False if asked to stop."""
+        for _ in range(seconds):
+            if self.stop_requested():
+                return False
+            self.heartbeat()
+            self.hw.sleep(1)
+        return True
+
+    def _interrupted(self, record: dict) -> None:
+        if not self.control.shutting_down():
+            self._end(record, "stopped", "stopped by the user")
+
+    def _close(
+        self, record: dict | None, state: str, reason: str, result: tuple[int, int] | None = None
+    ) -> None:
+        if record is None:  # damaged: replace it
+            record = new_record(self.hw, Plan("ratio", 0, 0, 0, 0), self.now())
+        for entry in record["history"]:
+            if entry["result"] == "running":
+                entry["result"] = "stopped"
+        record |= {"state": state, "reason": reason, "result": result}
+        try:
+            save(self.paths, record)
+        finally:  # even with an unwritable record, do not leave the unit enabled
+            self.control.restore_recovery()
+            self.control.disable()
+
+    def _end(
+        self, record: dict, state: str, reason: str, result: tuple[int, int] | None = None
+    ) -> None:
+        revert(self.hw, self.paths)
+        self._close(record, state, reason, result)
+        print(f"tuning {state}: {reason}")
+        if result and record["plan"]["save"]:
+            self._save_for_boot(record, result)
+
+    def _save_for_boot(self, record: dict, result: tuple[int, int]) -> None:
+        try:
+            problem = self._apply(*result)
+            if problem:
+                raise X99Error(problem)
+            # Tuning went back to stock power settings; keep the ones saved earlier.
+            saved = service.read(self.service.path, self.service.require_root_owned)
+            if saved:
+                set_power(self.hw, saved.power(), self.paths)
+            self.heartbeat()
+            self.service.install()
+            record["reason"] += "; saved for boot"
+        except Exception as e:
+            revert(self.hw, self.paths)
+            record["reason"] += f"; NOT saved for boot: {e}"
+        save(self.paths, record)
+
+    def _fail(self, record: dict | None, reason: str) -> None:
+        try:
+            revert(self.hw, self.paths)
+        except Exception as e:
+            reason += f"; REVERT FAILED, reboot: {e}"
+        self._close(record, "error", reason)
+        print(f"tuning error: {reason}")
+
+
+def linux_tuner(hw: Hardware, **kwargs) -> Tuner:
+    paths = Paths()
+    boot = service.Service(hw, paths, service.SystemdUnits())
+    return Tuner(hw, watchdog.LinuxSystem(), SystemdControl(), boot, paths, **kwargs)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Internal: run by the systemd unit.")
+    parser.add_argument("command", choices=("run", "post"))
+    args = parser.parse_args()
+    if args.command == "post":
+        watchdog.kill_unit_processes()
+        linux_tuner(LinuxHardware()).post()
+        return 0
+    stopping: list[int] = []
+    signal.signal(signal.SIGTERM, lambda number, frame: stopping.append(number))
+    tuner = linux_tuner(
+        LinuxHardware(),
+        heartbeat=watchdog.notify_systemd,
+        stop_requested=lambda: bool(stopping),
+    )
+    sys.stdout.reconfigure(line_buffering=True)  # for the journal
+    tuner.run()
+    return 0

@@ -1,0 +1,23 @@
+[Unit]
+Description=CPU auto tuning
+# Enabled only while a run is active. No x99oc.off condition: the tuner reads it
+# and ends the run. Ordering as in x99oc.service, to avoid a cycle.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+After=sysinit.target basic.target systemd-modules-load.service x99oc.service
+After=power-profiles-daemon.service tuned.service auto-cpufreq.service tlp.service
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/x99oc/x99oc-tune run
+ExecStopPost=/usr/lib/x99oc/x99oc-tune post
+# Stop signals reach the tuner only, which then ends stress-ng.
+KillMode=mixed
+# A hung tuner is killed, and ExecStopPost reverts.
+WatchdogSec=60
+NotifyAccess=main
+Nice=-10
+
+[Install]
+WantedBy=multi-user.target

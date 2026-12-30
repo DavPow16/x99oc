@@ -11,18 +11,21 @@ from .window import MainWindow
 
 def fake_client(directory: Path) -> Client:
     from ..config import Config
-    from ..fake import FakeHardware, FakeStress, fake_service
+    from ..fake import FakeHardware, FakeStress, FakeTuning, fake_service
     from ..helper import Helper
     from ..state import Paths
 
     hw = FakeHardware()
 
     paths = Paths(directory, directory)
-    helper = Helper(hw, paths, FakeStress(), lambda: [], Config, fake_service(hw, paths))
+    tuning = FakeTuning(hw, paths)
+    boot = fake_service(hw, paths)
+    helper = Helper(hw, paths, FakeStress(), lambda: [], Config, boot, tuning)
     original = helper.status
 
     def status(args):
         hw.sleep(1)  # the fake's clock only moves when something sleeps
+        tuning.advance()
         return original(args)
 
     helper.operations["status"] = status
