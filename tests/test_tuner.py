@@ -132,6 +132,77 @@ def test_undervolt_with_nothing_below_stock():
     assert tried[-1] == ("validate", 40, 0)
 
 
+def cores_plan(**changes):
+    values = {"goal": "cores", "ratio": 41, "max_ratio": 43, "offset_limit_mv": 30}
+    return Plan(**values | {"max_temp": 80, "start_offset_mv": 10} | changes)
+
+
+def tiers(outcome, plan=None):
+    history = []
+    for _ in range(100):
+        step = next_step(plan or cores_plan(), history)
+        if isinstance(step, Done):
+            return step, history
+        history.append(vars(step) | {"result": outcome(step)})
+    raise AssertionError("the search did not end")
+
+
+def test_cores_tunes_six_then_four_then_two():
+    limits = {6: 42, 4: 42, 2: 43}
+    done, history = tiers(lambda s: "fail" if s.cores and s.ratio > limits[s.cores] else "pass")
+    assert done.result == ([43, 43, 42, 42, 42, 42, 41, 41], 10)
+    assert [h["cores"] for h in history if h["stage"] == "screen"][:2] == [6, 6]
+    assert history[-1]["stage"] == "validate"
+
+
+def test_cores_uses_all_the_voltage_before_closing_a_tier():
+    done, history = tiers(lambda s: "crash" if s.cores == 6 else "pass")
+    assert [h["offset_mv"] for h in history if h["cores"] == 6] == [10, 20, 30]
+    assert done.result[0] == [43, 43, 43, 43, 41, 41, 41, 41]
+
+
+def test_an_unreached_ratio_is_not_counted_or_retried_with_more_voltage():
+    done, history = tiers(lambda s: "unreached" if s.cores else "pass")
+    assert done.result is None
+    assert [(h["cores"], h["offset_mv"]) for h in history[1:]] == [(6, 10), (4, 10), (2, 10)]
+
+
+def test_a_failed_table_gets_voltage_then_lower_ratios():
+    def outcome(step):
+        if step.stage == "validate":
+            return "fail" if step.ratio == 43 else "pass"
+        return "pass"
+
+    done, history = tiers(outcome)
+    assert done.result == ([42] * 6 + [41, 41], 10)
+    assert [h["offset_mv"] for h in history if h["stage"] == "validate"] == [10, 20, 30, 10]
+
+
+def test_a_cores_run_tests_each_tier_under_light_load(rig, hw):
+    rig.tuner().start(cores_plan(ratio=40, max_ratio=41, offset_limit_mv=10))
+    record = rig.run_until_over()
+    assert record["result"] == [[41] * 6 + [40, 40], 10], record["history"]
+    screens = [h for h in record["history"] if h["stage"] == "screen"]
+    assert screens[0]["light_mhz"] == {"5": 4100, "6": 4100}
+    assert {len(x) for x in rig.system.loads if x} >= {5, 6}
+    assert at_stock(hw)
+
+
+def test_a_clock_that_stays_low_under_light_load_is_unreached(rig, hw):
+    start = rig.system.start_stress
+
+    def all_cores_counted_active(phase, seconds, log, cpus=None):
+        process = start(phase, seconds, log, cpus)
+        hw.load_cores = None
+        return process
+
+    rig.system.start_stress = all_cores_counted_active
+    rig.tuner().start(cores_plan(ratio=40, max_ratio=41, offset_limit_mv=10))
+    record = rig.run_until_over()
+    assert [h["result"] for h in record["history"]] == ["pass"] + ["unreached"] * 3
+    assert record["result"] is None
+
+
 def test_stopped_entries_are_ignored():
     history = [{"stage": "baseline", "ratio": 40, "offset_mv": 0, "result": "stopped"}]
     assert next_step(ratio_plan(), history) == Step("baseline", 40, 0)
@@ -399,6 +470,7 @@ def test_a_hung_tuner_is_closed_by_post(rig, hw):
         ratio_plan(start_offset_mv=15),
         ratio_plan(start_offset_mv=-10),
         undervolt_plan(start_offset_mv=10),
+        cores_plan(max_ratio=41),
         ratio_plan(max_ratio=60),
         ratio_plan(offset_limit_mv=-10),
         ratio_plan(offset_limit_mv=25),

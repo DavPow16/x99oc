@@ -40,6 +40,13 @@ def label(text: str = "") -> QLabel:
     return widget
 
 
+def _ratios(value: int | list[int]) -> str:
+    """One ratio, or one per active-core count starting at one core."""
+    if isinstance(value, int):
+        return f"{value}x"
+    return " ".join(f"{r}x" for r in value)
+
+
 def summary(saved: dict) -> str:
     """Saved or current boot settings in words."""
     ratios = saved["ratios"]
@@ -282,6 +289,7 @@ class MainWindow(QMainWindow):
         self.goal = QComboBox()
         self.goal.addItem("Highest all-core ratio", "ratio")
         self.goal.addItem("Lowest core voltage at one ratio", "undervolt")
+        self.goal.addItem("Highest ratios for 6, 4 and 2 active cores", "cores")
         self.tune_ratio = QSpinBox(suffix="x")
         self.tune_max_ratio = QSpinBox(suffix="x")
         self.tune_offset = QSpinBox(singleStep=10, suffix=" mV")
@@ -323,8 +331,10 @@ class MainWindow(QMainWindow):
         return page
 
     def _goal_changed(self) -> None:
-        ratio = self.goal.currentData() == "ratio"
-        self.ratio_label.setText("Ratio to start from" if ratio else "Ratio")
+        goal = self.goal.currentData()
+        ratio = goal != "undervolt"  # both others raise ratios
+        names = {"ratio": "Ratio to start from", "undervolt": "Ratio", "cores": "All-core ratio"}
+        self.ratio_label.setText(names[goal])
         self.offset_label.setText("Highest voltage offset" if ratio else "Lowest voltage offset")
         self.tune_max_ratio.setEnabled(ratio)
         limits = self.system["limits"] if self.system else {}
@@ -476,11 +486,16 @@ class MainWindow(QMainWindow):
                 lines.append(f"Reason: {record['reason']}")
             if record["result"]:
                 ratio, offset = record["result"]
-                lines.append(f"Result: {ratio}x with {offset:+d} mV core offset")
+                lines.append(f"Result: {_ratios(ratio)} with {offset:+d} mV core offset")
             if record["recovery"]:
                 lines.append(f"Crash recovery: {record['recovery']}")
             for n, h in enumerate(record["history"], 1):
-                line = f"{n}. {h['stage']} {h['ratio']}x {h['offset_mv']:+d} mV: {h['result']}"
+                what = _ratios(h.get("ratios") or h["ratio"])
+                if h.get("cores"):
+                    what = f"{h['ratio']}x for {h['cores']} cores"
+                line = f"{n}. {h['stage']} {what} {h['offset_mv']:+d} mV: {h['result']}"
+                if h.get("light_mhz"):
+                    line += f" [{describe_light(h['light_mhz'])}]"
                 lines.append(line + (f" ({h['reason']})" if h["reason"] else ""))
             self.tune_text.setText("\n".join(lines))
         self._enable()
@@ -507,6 +522,11 @@ class MainWindow(QMainWindow):
             "A hang may need you to press reset. A passed result is not a guarantee of "
             "stability."
         )
+        if args["goal"] == "cores":
+            text += (
+                "\n\nA ratio for fewer cores counts only if the measured clock reached it, "
+                "which some boards do only part of the time."
+            )
         if not self.system["cpu"]["tested"]:
             text += "\n\nThis hardware is untested, so this is experimental."
             args["experimental_ok"] = True

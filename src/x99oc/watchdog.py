@@ -259,13 +259,16 @@ def physical_cpus(hw: Hardware) -> list[int]:
     return [cores[key] for key in sorted(cores)]
 
 
-def light_slots(cpus: list[int], ratios: list[int]) -> list[list[int]]:
+def light_slots(
+    cpus: list[int], ratios: list[int], counts: tuple[int, ...] | None = None
+) -> list[list[int]]:
     """Which CPUs to load, in turn, so that every core runs at each higher ratio.
 
-    The ratios tested are those above the all-core one, or else 1 and 2 active cores.
+    `counts`: how many cores to load at once. By default those with a ratio above
+    the all-core one, or else 1 and 2.
     """
     cores = len(cpus)
-    counts = [n for n in range(1, cores) if ratios[n - 1] > ratios[-1]]
+    counts = counts or [n for n in range(1, cores) if ratios[n - 1] > ratios[-1]]
     counts = counts or [n for n in (1, 2) if n < cores] or [1]
     return [
         [cpus[(start + i) % cores] for i in range(n)]
@@ -308,6 +311,7 @@ def run(
     heartbeat: Callable[[], None] = lambda: None,
     stop_requested: Callable[[], bool] = lambda: False,
     test: str = "cpu",
+    counts: tuple[int, ...] | None = None,
 ) -> dict:
     status: dict = {"state": "running", "minutes": minutes, "elapsed_s": 0, "test": test}
     status |= {"temp_c": None, "peak_c": None, "avg_mhz": None, "reason": None, "revert": None}
@@ -335,7 +339,7 @@ def run(
             if phase != "light":
                 slots.append((phase, None, seconds))
                 continue
-            groups = light_slots(physical_cpus(hw), status["settings"]["ratios"])
+            groups = light_slots(physical_cpus(hw), status["settings"]["ratios"], counts)
             each = max(MIN_SLOT_S, seconds // len(groups))
             slots += [(phase, group, each) for group in groups]
         for phase, loaded, duration in slots:

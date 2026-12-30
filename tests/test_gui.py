@@ -192,6 +192,23 @@ def test_auto_tune_starts_at_the_chosen_offset(app, window):
     assert (plan["ratio"], plan["start_offset_mv"]) == (41, 10)
 
 
+def test_auto_tune_offers_the_ratios_for_fewer_cores(app, window):
+    asked = []
+    window.ask = lambda title, text: asked.append(text) or True
+    window.goal.setCurrentIndex(window.goal.findData("cores"))
+    assert window.ratio_label.text() == "All-core ratio"
+    window.tune_button.click()
+    wait(app, lambda: window.tune_active and window.client.idle)
+    assert "reached" in asked[0]
+    assert tuner.load(window.client.helper.paths)["plan"]["goal"] == "cores"
+    helper = window.client.helper
+    helper.tuning.STEP_S = 0
+    for _ in range(3):
+        helper.tuning.advance()
+    window.poll()
+    wait(app, lambda: "for 6 cores" in window.tune_text.text())
+
+
 def test_opens_on_the_tune_tab_during_a_run(app, window, tmp_path):
     window.ask = lambda *_: True
     window.tune_button.click()

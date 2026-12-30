@@ -1,4 +1,4 @@
-"""Auto tuning: search for the highest ratio or the lowest core voltage, across crashes.
+"""Auto tuning: search for the highest ratios or the lowest core voltage, across crashes.
 
 The plan and the history of tried points are written to disk before each point is
 applied, and the next point is worked out from them alone, so that a run carries
@@ -24,7 +24,8 @@ from .limits import Limits, VoltageRequest, check_ratios
 from .state import Paths, load_stock, write_durably
 
 UNIT = watchdog.TUNE_UNIT
-GOALS = ("ratio", "undervolt")
+GOALS = ("ratio", "undervolt", "cores")
+TIERS = (6, 4, 2)  # "cores" goal: active-core counts, tuned in this order
 STEP_MV = 10
 MARGIN_MV = 10  # undervolt: stay this far above the lowest offset that passed a screen
 SCREEN_MIN = 10
@@ -39,9 +40,9 @@ BOARD = "/sys/class/dmi/id/board_name"
 @dataclass
 class Plan:
     goal: str
-    ratio: int  # ratio goal: the known-good start. undervolt goal: the fixed ratio
-    max_ratio: int  # ratio goal only
-    offset_limit_mv: int  # ratio goal: highest offset to add. undervolt goal: lowest to try
+    ratio: int  # ratio goal: the start. undervolt: the fixed ratio. cores: the all-core ratio
+    max_ratio: int  # ratio and cores goals
+    offset_limit_mv: int  # undervolt goal: lowest offset to try. Else: highest to add
     max_temp: int
     max_hours: int = 24
     max_crashes: int = 20
@@ -54,6 +55,8 @@ class Step:
     stage: str  # "baseline", "screen" or "validate"
     ratio: int
     offset_mv: int
+    ratios: list[int] | None = None  # "cores" goal: one per active-core count
+    cores: int | None = None  # "cores" goal: the tier being screened
 
     @property
     def minutes(self) -> int:
@@ -62,13 +65,13 @@ class Step:
 
 @dataclass(frozen=True)
 class Done:
-    result: tuple[int, int] | None  # ratio, offset
+    result: tuple[int | list[int], int] | None  # ratio or ratios, offset
     reason: str
 
 
-def next_step(plan: Plan, history: list[dict]) -> Step | Done:
+def next_step(plan: Plan, history: list[dict], cores: int = 8) -> Step | Done:
     """What to try next. Entries stopped by the user or the clock say nothing about a point."""
-    tried = [h for h in history if h["result"] in ("pass", "fail", "crash")]
+    tried = [h for h in history if h["result"] in ("pass", "fail", "crash", "unreached")]
     failed = [(h["ratio"], h["offset_mv"]) for h in tried if h["result"] != "pass"]
     passed = [h for h in tried if h["result"] == "pass"]
     screened = [(h["ratio"], h["offset_mv"]) for h in passed if h["stage"] != "validate"]
@@ -78,12 +81,14 @@ def next_step(plan: Plan, history: list[dict]) -> Step | Done:
         return any(ratio >= r and offset <= o for r, o in failed)
 
     ratio_goal = plan.goal == "ratio"
-    ceiling = plan.offset_limit_mv if ratio_goal else 0
+    ceiling = 0 if plan.goal == "undervolt" else plan.offset_limit_mv
     if not screened:  # the starting point, with more voltage each time it fails
         for offset in range(plan.start_offset_mv, ceiling + 1, STEP_MV):
             if not bad(plan.ratio, offset):
                 return Step("baseline", plan.ratio, offset)
         return Done(None, "the starting point failed at every voltage allowed")
+    if plan.goal == "cores":
+        return _next_tier(plan, tried, cores)
     for h in passed:
         if h["stage"] == "validate":
             return Done((h["ratio"], h["offset_mv"]), "passed validation")
@@ -114,6 +119,53 @@ def next_step(plan: Plan, history: list[dict]) -> Step | Done:
     return Done(None, "no point passed validation")
 
 
+def _next_tier(plan: Plan, tried: list[dict], cores: int) -> Step | Done:
+    """Raise the ratio for 6 active cores, then 4, then 2, and validate the whole table.
+
+    Voltage only goes up during a run, so what passed earlier still holds.
+    """
+    offset = max(h["offset_mv"] for h in tried if h["result"] == "pass")
+    tiers = [k for k in TIERS if k < cores]
+    held: dict[int, int] = {}
+
+    def table(values: dict[int, int]) -> list[int]:
+        ratios = [plan.ratio] * cores
+        for k in tiers:  # largest first, so that fewer cores override
+            if k in values:
+                ratios[:k] = [values[k]] * k
+        return ratios
+
+    floor = plan.ratio
+    for k in tiers:
+        mine = [h for h in tried if h.get("cores") == k]
+        floor = max([floor] + [h["ratio"] for h in mine if h["result"] == "pass"])
+        held[k] = floor
+        # A clock that never got there says nothing, and a higher ratio will not either.
+        if any(h["result"] == "unreached" for h in mine) or floor >= plan.max_ratio:
+            continue
+        ratio = floor + 1
+        for extra in range(offset, plan.offset_limit_mv + 1, STEP_MV):
+            if not any(
+                h["result"] != "pass" and ratio >= h["ratio"] and extra <= h["offset_mv"]
+                for h in mine
+            ):
+                return Step("screen", ratio, extra, table(held | {k: ratio}), k)
+
+    validations = [h for h in tried if h["stage"] == "validate"]
+    for h in validations:
+        if h["result"] == "pass":
+            return Done((h["ratios"], h["offset_mv"]), "passed validation")
+    # More voltage first, then one ratio less on every tier.
+    for drop in range(plan.max_ratio - plan.ratio):
+        ratios = table({k: max(plan.ratio, r - drop) for k, r in held.items()})
+        if max(ratios) == plan.ratio:
+            break
+        for extra in range(offset, plan.offset_limit_mv + 1, STEP_MV):
+            if not any(h["ratios"] == ratios and extra <= h["offset_mv"] for h in validations):
+                return Step("validate", max(ratios), extra, ratios)
+    return Done(None, "nothing above the all-core ratio passed for fewer cores")
+
+
 def validate(plan: Plan, hw: Hardware, limits: Limits, paths: Paths) -> None:
     info = cpu.detect(hw)
     info.require_unlocked()
@@ -129,14 +181,18 @@ def validate(plan: Plan, hw: Hardware, limits: Limits, paths: Paths) -> None:
         check_ratios([ratio], info.cores, info.base_ratio, max(stock_ratios), limits)
     if plan.offset_limit_mv % STEP_MV:
         raise ValidationError(f"the offset limit must be a multiple of {STEP_MV} mV")
-    if plan.goal == "ratio":
+    if plan.goal != "undervolt":
         if plan.max_ratio < plan.ratio:
             raise ValidationError("the highest ratio must not be below the starting ratio")
+        if plan.goal == "cores" and plan.max_ratio == plan.ratio:
+            raise ValidationError("the highest ratio must be above the all-core ratio")
+        if plan.goal == "cores" and info.cores <= min(TIERS):
+            raise ValidationError(f"needs more than {min(TIERS)} cores")
         if not 0 <= plan.offset_limit_mv <= limits.offset_max_mv:
             raise ValidationError(f"the offset limit must be 0 to {limits.offset_max_mv} mV")
     elif not limits.offset_min_mv <= plan.offset_limit_mv < 0:
         raise ValidationError(f"the offset limit must be {limits.offset_min_mv} mV up to below 0")
-    low, high = (0, plan.offset_limit_mv) if plan.goal == "ratio" else (plan.offset_limit_mv, 0)
+    low, high = sorted((0, plan.offset_limit_mv))
     if plan.start_offset_mv % STEP_MV or not low <= plan.start_offset_mv <= high:
         raise ValidationError(
             f"the starting offset must be {low} to {high} mV in steps of {STEP_MV}"
@@ -385,21 +441,25 @@ class Tuner:
             crashes = [h for h in history if h["result"] == "crash"]
             if len(crashes) >= plan.max_crashes:
                 return self._end(record, "stopped", f"reached {plan.max_crashes} crashes")
-            step = next_step(plan, history)
+            step = next_step(plan, history, info.cores)
             if isinstance(step, Done):
                 return self._end(record, "done", step.reason, step.result)
             if self.now() >= deadline:
                 return self._end(record, "stopped", "reached the time limit")
             if self.stop_requested():
                 return self._interrupted(record)
-            entry = asdict(step) | {"result": "running", "reason": None}
+            entry = {key: value for key, value in asdict(step).items() if value is not None}
+            entry |= {"result": "running", "reason": None}
             history.append(entry)
             save(self.paths, record)  # before applying: it may be what crashes
-            print(f"{step.stage}: {step.ratio}x, offset {step.offset_mv} mV")
-            result, reason = self._try(step, plan, deadline)
+            what = " ".join(f"{r}x" for r in step.ratios) if step.ratios else f"{step.ratio}x"
+            print(f"{step.stage}: {what}, offset {step.offset_mv} mV")
+            result, reason, clocks = self._try(step, plan, deadline)
             if result == "stopped" and self.control.shutting_down():
                 return  # the entry stays "running": a reboot mid-test counts as a crash
             entry |= {"result": result, "reason": reason}
+            if clocks:
+                entry["light_mhz"] = clocks
             save(self.paths, record)
             print(f"{result}: {reason or ''}")
             if result == "stopped":
@@ -407,17 +467,24 @@ class Tuner:
                     return self._end(record, "stopped", "reached the time limit")
                 return self._end(record, "stopped", "stopped by the user")
 
-    def _try(self, step: Step, plan: Plan, deadline: float) -> tuple[str, str | None]:
+    def _try(self, step: Step, plan: Plan, deadline: float) -> tuple[str, str | None, dict | None]:
         """Apply one point, test it and go back to stock. Raise if the run cannot go on."""
+
+        # A tier is screened by loading that many cores, and one fewer, and nothing else.
+        test, counts = TEST, None
+        if step.cores:
+            test, counts = "light", (step.cores - 1, step.cores)
+        elif step.ratios:
+            test = "all"
 
         def interrupted() -> bool:
             return self.stop_requested() or self.now() >= deadline
 
         try:
             revert(self.hw, self.paths)  # nothing set earlier may be part of the test
-            problem = self._apply(step.ratio, step.offset_mv)
+            problem = self._apply(step.ratios or step.ratio, step.offset_mv)
             if problem:
-                return "fail", problem
+                return "fail", problem, None
             status = watchdog.run(
                 self.hw,
                 self.system,
@@ -426,21 +493,30 @@ class Tuner:
                 self.paths,
                 self.heartbeat,
                 interrupted,
-                TEST,
+                test,
+                counts,
             )
         finally:
             revert(self.hw, self.paths)
+        clocks = status.get("light_mhz")
         if status["state"] == "passed":
-            return "pass", None
+            if step.cores:
+                floor = step.ratio * 100 - watchdog.CLOCK_TOLERANCE_MHZ
+                low = [n for n in counts if (clocks or {}).get(str(n), 0) < floor]
+                if low:
+                    cases = " and ".join(map(str, low))
+                    return "unreached", f"clock too low with {cases} cores loaded", clocks
+            return "pass", None, clocks
         if status["state"] == "stopped":
-            return "stopped", None
+            return "stopped", None, clocks
         if not status.get("unstable"):
             raise X99Error(f"the stress test could not run: {status['reason']}")
-        return "fail", status["reason"]
+        return "fail", status["reason"], clocks
 
-    def _apply(self, ratio: int, offset_mv: int) -> str | None:
+    def _apply(self, ratios: int | list[int], offset_mv: int) -> str | None:
         """Return why the CPU would not take the point, or None once it has."""
-        request = Request([ratio], core=VoltageRequest(offset_mv=offset_mv))
+        ratios = [ratios] if isinstance(ratios, int) else ratios
+        request = Request(ratios, core=VoltageRequest(offset_mv=offset_mv))
         for attempt in range(1, APPLY_ATTEMPTS + 1):
             self.heartbeat()
             try:

@@ -150,7 +150,7 @@ class FakeHardware:
 
     @contextmanager
     def load(self):
-        self.loaded = True
+        self.loaded, self.load_cores = True, None
         try:
             yield
         finally:
@@ -358,11 +358,11 @@ class FakeTuning:
             entry = history[-1]
             needed = max((entry["ratio"] - 40) * 10, -40)
             entry["result"] = "pass" if entry["offset_mv"] >= needed else "fail"
-        step = tuner.next_step(tuner.Plan(**record["plan"]), history)
+        step = tuner.next_step(tuner.Plan(**record["plan"]), history, record["cores"])
         if isinstance(step, tuner.Done):
             record |= {"state": "done", "reason": step.reason, "result": step.result}
         else:
-            entry = {"stage": step.stage, "ratio": step.ratio, "offset_mv": step.offset_mv}
+            entry = {key: value for key, value in vars(step).items() if value is not None}
             history.append(entry | {"result": "running", "reason": None})
         tuner.save(self.paths, record)
 
