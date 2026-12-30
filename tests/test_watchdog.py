@@ -276,3 +276,13 @@ def test_per_core_ratios_count_as_tested_only_with_the_light_load(hw, paths):
     assert service.current(hw, paths).tested_minutes == 0
     watchdog.run(hw, FakeSystem(hw), 1, paths=paths, test="all")
     assert service.current(hw, paths).tested_minutes == 1
+
+
+def test_a_ratio_the_clock_never_reached_is_not_tested(hw, paths):
+    apply(hw, Request(ratios=[41, 41, 40, 40, 40, 40, 40, 40]), paths)
+    status = watchdog.run(hw, FakeSystem(hw), 1, paths=paths, test="all")
+    assert watchdog.describe_unreached(status) is None
+    status["light_mhz"] = {"1": 3977, "2": 3947}  # as measured on the X99
+    watchdog.write_status(paths, status)
+    assert service.current(hw, paths).tested_minutes == 0
+    assert watchdog.describe_unreached(status).endswith("41x with 1 active, 41x with 2 active")

@@ -133,7 +133,10 @@ class Helper:
         result: dict = {"protocol": PROTOCOL, "telemetry": self._telemetry()}
         last = self.stress.status()
         if last and last.get("settings"):
-            last = last | {"tested": watchdog.describe_settings(last["settings"])}
+            last = last | {
+                "tested": watchdog.describe_settings(last["settings"]),
+                "unreached": watchdog.describe_unreached(last),
+            }
         result["stress"] = {"active": self.stress.active(), "last": last}
         if _flag(args, "full"):
             result["system"] = self._system()

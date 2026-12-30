@@ -474,11 +474,15 @@ class MainWindow(QMainWindow):
                     # After a failure or crash, this points at the weak core.
                     lines.append("Loaded CPUs: " + ", ".join(map(str, last["light_cpus"])))
                 lines.append(f"Temperature: {last.get('temp_c')} °C, peak {last.get('peak_c')} °C")
-                lines.append(f"Average clock: {last.get('avg_mhz') or 'not measured'} MHz")
+                avg = last.get("avg_mhz")
+                if avg or last.get("test") != "light":
+                    lines.append(f"Average clock: {f'{avg} MHz' if avg else 'not measured'}")
                 if last.get("light_mhz"):
                     lines.append(f"Light load clock: {describe_light(last['light_mhz'])}")
             if last.get("tested"):
                 lines.append(f"Tested: {last['tested']}")
+            if last.get("unreached"):
+                lines.append(last["unreached"])
             self.stress_text.setText("\n".join(lines))
         self._enable()
         if ended:

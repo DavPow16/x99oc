@@ -54,6 +54,7 @@ THERM_STATUS = 0x19C
 PACKAGE_THERM_STATUS = 0x1B1
 UNFINISHED = ("starting", "running")
 WARMUP_S = 5
+CLOCK_TOLERANCE_MHZ = 50  # half a ratio step
 MACHINE_CHECK = re.compile(
     r"\[Hardware Error\]|machine check events logged|machine check exception", re.IGNORECASE
 )
@@ -176,6 +177,27 @@ def write_status(paths: Paths, status: dict) -> None:
 def describe_light(clocks: dict) -> str:
     """Measured clocks under light load, to show whether the higher ratios were reached."""
     return ", ".join(f"{n} active: {mhz} MHz" for n, mhz in clocks.items())
+
+
+def unreached(ratios: list[int], light_mhz: dict) -> list[int]:
+    """Active-core counts whose higher ratio the measured clock never showed."""
+    return [
+        n
+        for n, ratio in enumerate(ratios, 1)
+        if ratio > ratios[-1] and light_mhz.get(str(n), 0) < ratio * 100 - CLOCK_TOLERANCE_MHZ
+    ]
+
+
+def describe_unreached(status: dict) -> str | None:
+    """Warning for a light load that ran below the ratios it was meant to test."""
+    if status.get("state") != "passed" or status.get("test") not in ("all", "light"):
+        return None
+    ratios = status["settings"]["ratios"]
+    missed = unreached(ratios, status.get("light_mhz") or {})
+    if not missed:
+        return None
+    cases = ", ".join(f"{ratios[n - 1]}x with {n} active" for n in missed)
+    return f"NOT tested, the clock stayed below: {cases}"
 
 
 def describe_settings(settings: dict) -> str:

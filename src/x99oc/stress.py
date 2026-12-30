@@ -33,13 +33,16 @@ def summary(status: dict) -> str:
     lines.append(f"ran {status.get('elapsed_s', 0)} s, limit {status.get('limit_c')} C")
     lines.append(f"peak temperature: {status.get('peak_c')} C")
     clock = f"{status['avg_mhz']} MHz" if status.get("avg_mhz") else "not measured"
-    lines.append(f"average clock: {clock}")
+    if status.get("avg_mhz") or status.get("test") != "light":
+        lines.append(f"average clock: {clock}")
     if status.get("light_cpus") and status["state"] != "passed":
         lines.append(f"loaded CPUs: {status['light_cpus']}")
     if status.get("light_mhz"):
         lines.append(f"light load clock: {watchdog.describe_light(status['light_mhz'])}")
     if status.get("settings"):
         lines.append(f"tested: {watchdog.describe_settings(status['settings'])}")
+    if warning := watchdog.describe_unreached(status):
+        lines.append(warning)
     if status["state"] == "passed":
         lines.append("A pass does not guarantee stability.")
     return "\n".join(lines)
