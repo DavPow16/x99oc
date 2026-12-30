@@ -11,6 +11,8 @@ core and cache voltage, CPU governor, stress testing and apply-at-boot.
 Developed and tested on one machine: a Machinist E5-MR9A with a Xeon
 E5-1680 v3 (Haswell-EP), running CachyOS with `intel_pstate`.
 
+Tested with BIOSiEngineer's modified BIOS. Stock BIOS behaviour is unknown.
+
 Other unlocked CPUs and boards are allowed after an "experimental" confirmation,
 but have never been tried. On CPUs other than Haswell-EP the tool does not guess
 how to make new ratios take effect; it applies them, measures the clock and
