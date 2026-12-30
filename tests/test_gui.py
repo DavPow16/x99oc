@@ -1,0 +1,157 @@
+import os
+import sys
+import time
+
+import pytest
+
+pytest.importorskip("PySide6")
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QSettings  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFormLayout  # noqa: E402
+
+from x99oc.fake import STOCK_RATIOS  # noqa: E402
+from x99oc.gui.__main__ import fake_client  # noqa: E402
+from x99oc.gui.client import HelperClient  # noqa: E402
+from x99oc.gui.window import MainWindow  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+def wait(app, condition):
+    end = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < end, "timed out"
+        app.processEvents()
+        time.sleep(0.005)
+
+
+@pytest.fixture
+def window(app, tmp_path):
+    settings = QSettings(str(tmp_path / "gui.ini"), QSettings.Format.IniFormat)
+    window = MainWindow(fake_client(tmp_path), settings, poll_ms=60_000)
+    wait(app, lambda: window.system and window.client.idle)
+    yield window
+    window.close()
+
+
+def test_apply_and_revert(app, window):
+    hw = window.client.helper.hw
+    asked = []
+    window.ask = lambda title, text: asked.append(text) or True
+    window.set_ratios.setChecked(True)
+    window.ratio_spins[0][1].setValue(39)
+    window.apply_button.click()
+    wait(app, lambda: window.client.idle and not window.changing)
+    assert "Above the stock maximum" in asked[0]
+    assert "Measured 3900 MHz" in window.message.text()
+    assert "1C: 39x" in window.info["Turbo ratios"].text()
+    window.revert_button.click()
+    wait(app, lambda: window.client.idle and not window.changing)
+    assert hw.msr[0x1AD] == STOCK_RATIOS
+
+
+def test_declined_confirmation_sends_nothing(app, window):
+    window.ask = lambda *_: False
+    window.set_ratios.setChecked(True)
+    window.ratio_spins[0][1].setValue(39)
+    window.apply_button.click()
+    assert window.client.idle
+    assert window.client.helper.hw.msr[0x1AD] == STOCK_RATIOS
+
+
+def test_untouched_controls_request_nothing(window):
+    assert window.apply_args() == {}
+    assert window.power_args() == {}
+
+
+def test_stress_buttons(app, window):
+    window.start_button.click()
+    wait(app, lambda: window.client.idle and window.stress_active)
+    assert not window.apply_button.isEnabled()
+    window.stop_button.click()
+    wait(app, lambda: window.client.idle)
+    window.poll()
+    wait(app, lambda: window.client.idle and not window.stress_active)
+    assert "stopped" in window.stress_text.text()
+
+
+SERVE = """
+import sys
+from pathlib import Path
+from x99oc.config import Config
+from x99oc.fake import FakeHardware, FakeStress, fake_service
+from x99oc.helper import Helper, serve
+from x99oc.state import Paths
+d = Path(sys.argv[1])
+hw, paths = FakeHardware(), Paths(d, d)
+helper = Helper(hw, paths, FakeStress(), lambda: [], Config, fake_service(hw, paths))
+serve(helper, sys.stdin, sys.stdout)
+"""
+
+
+def test_pipe_to_a_helper_process(app, tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(sys.path))
+    client = HelperClient([sys.executable, "-c", SERVE, str(tmp_path)])
+    replies = []
+    client.request("status", {"full": True}, lambda result, error: replies.append((result, error)))
+    client.request("nope", {}, lambda result, error: replies.append((result, error)))
+    wait(app, lambda: len(replies) == 2)
+    assert replies[0][0]["system"]["cpu"]["cores"] == 8
+    assert "unknown operation" in replies[1][1]
+    client.close()
+
+
+def test_a_dead_helper_is_reported_once(app):
+    client = HelperClient(["/usr/bin/false"])
+    lost, replies = [], []
+    client.lost.connect(lost.append)
+    client.request("status", {}, lambda result, error: replies.append(error))
+    wait(app, lambda: lost)
+    client.request("status", {}, lambda result, error: replies.append(error))
+    assert len(lost) == 1
+    assert "exited with code 1" in replies[0]
+    assert replies[1] == "the helper is not running"
+
+
+@pytest.mark.parametrize("policy", ["AllNonFixedFieldsGrow", "FieldsStayAtSizeHint"])
+def test_overview_text_is_not_clipped(app, window, policy):
+    for form in window.findChildren(QFormLayout):  # the second policy is what KDE uses
+        form.setFieldGrowthPolicy(getattr(QFormLayout.FieldGrowthPolicy, policy))
+    window.resize(760, 640)
+    window.show()
+    window.poll()
+    wait(app, lambda: window.client.idle)
+    app.processEvents()
+    for name, widget in window.info.items():
+        assert widget.height() >= widget.sizeHint().height(), name
+        assert widget.width() >= widget.sizeHint().width(), name
+
+
+def test_install_and_remove_at_boot(app, window):
+    asked = []
+    window.ask = lambda title, text: asked.append(text) or True
+    window.install_button.click()
+    wait(app, lambda: window.client.idle and not window.changing)
+    wait(app, lambda: window.client.idle)
+    assert "NOT passed a stress test" in asked[0]
+    assert window.boot_state.text().startswith("Installed. Saved: stock ratios")
+    window.remove_button.click()
+    wait(app, lambda: window.client.idle and not window.changing)
+    wait(app, lambda: window.client.idle)
+    assert window.boot_state.text() == "Not installed."
+
+
+def test_applied_offset_stays_visible(app, window):
+    window.ask = lambda *_: True
+    window.core_voltage.setChecked(True)
+    window.core_voltage.offset.setValue(-20)
+    window.apply_button.click()
+    wait(app, lambda: window.client.idle and not window.changing)
+    wait(app, lambda: window.client.idle)
+    assert "Core voltage: offset -20 mV" in window.now_set.text()
+    assert window.now_set.isEnabled()
+    assert window.core_voltage.offset.value() == -20

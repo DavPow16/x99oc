@@ -1,0 +1,12 @@
+[Unit]
+Description=Reapply CPU overclocking settings after resume
+ConditionKernelCommandLine=!x99oc.off
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/x99oc/x99oc-boot apply
+ExecStartPost=-/usr/bin/systemctl restart --no-block x99oc-confirm.timer
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

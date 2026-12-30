@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "x99oc"
+version = "0.1.0"
+description = "Overclocking tool for X99 boards on Linux"
+requires-python = ">=3.12"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+dependencies = []
+
+[project.optional-dependencies]
+gui = ["PySide6"]
+dev = ["pytest", "ruff"]
+
+[project.gui-scripts]
+x99oc = "x99oc.gui.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.flake8-bugbear]
+# Frozen dataclasses, safe as argument defaults.
+extend-immutable-calls = ["x99oc.state.Paths", "x99oc.limits.Limits"]

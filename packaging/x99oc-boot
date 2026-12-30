@@ -1,0 +1,4 @@
+#!/usr/bin/python3 -I
+from x99oc.service import main
+
+raise SystemExit(main())

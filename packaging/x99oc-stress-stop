@@ -1,0 +1,4 @@
+#!/usr/bin/python3 -I
+from x99oc.helper import stop_main
+
+stop_main()

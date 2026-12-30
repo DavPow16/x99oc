@@ -1,0 +1,7 @@
+[Unit]
+Description=Mark the overclock as stable after 5 minutes
+
+[Timer]
+OnActiveSec=5min
+AccuracySec=1s
+RemainAfterElapse=no

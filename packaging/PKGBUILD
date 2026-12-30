@@ -1,0 +1,30 @@
+# Run `makepkg -si` in this folder, from a copy of the project on a Linux filesystem.
+# It must not sit in the project root: makepkg's $srcdir would be the source folder.
+pkgname=x99oc
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Overclocking tool for X99 boards"
+arch=(any)
+install=x99oc.install
+license=(GPL-3.0-or-later)
+depends=(python pyside6 polkit stress-ng systemd)
+makedepends=(python-build python-installer python-setuptools python-wheel)
+
+build() {
+    rm -rf "$srcdir/build-tree"
+    mkdir -p "$srcdir/build-tree"
+    cp -r "$startdir/../src" "$startdir/../pyproject.toml" "$startdir/../README.md" \
+        "$startdir/../LICENSE" "$srcdir/build-tree/"
+    cd "$srcdir/build-tree"
+    python -m build --wheel --no-isolation
+}
+
+package() {
+    python -m installer --destdir="$pkgdir" "$srcdir"/build-tree/dist/*.whl
+    install -Dm755 -t "$pkgdir/usr/lib/x99oc" \
+        "$startdir/x99oc-helper" "$startdir/x99oc-stress-stop" "$startdir/x99oc-boot"
+    install -Dm644 -t "$pkgdir/usr/lib/systemd/system" "$startdir"/x99oc*.service \
+        "$startdir/x99oc-confirm.timer"
+    install -Dm644 -t "$pkgdir/usr/share/polkit-1/actions" "$startdir/org.x99oc.policy"
+    install -Dm644 -t "$pkgdir/usr/share/applications" "$startdir/x99oc.desktop"
+}

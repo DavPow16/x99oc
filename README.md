@@ -1,0 +1,127 @@
+# x99oc
+
+A desktop overclocking tool for X99 motherboards on Arch-based Linux: turbo ratios,
+core and cache voltage, CPU governor, stress testing and apply-at-boot.
+
+> **Warning:** overclocking can crash your computer, lose unsaved work or damage
+> hardware. This tool writes CPU registers directly. Use it at your own risk.
+
+## Tested hardware
+
+Developed and tested on one machine: a Machinist E5-MR9A PRO MAX with a Xeon
+E5-1680 v3 (Haswell-EP), running CachyOS with `intel_pstate`.
+
+Other unlocked CPUs and boards are allowed after an "experimental" confirmation,
+but have never been tried. On CPUs other than Haswell-EP the tool does not guess
+how to make new ratios take effect; it applies them, measures the clock and
+reverts if the clock is wrong.
+
+On the test machine, at stock voltage, 41x on all cores passed a 10-minute stress
+test and 42x caused a kernel panic. Your chip will differ.
+
+## Features
+
+- Live per-core clocks, temperature, core voltage, turbo ratios and history graph
+- All-core or per-active-core turbo ratios, checked by measuring the clock under load
+- Core and cache voltage offsets
+- Governor, `intel_pstate` mode, turbo, frequency limits and energy bias
+- Stress test (CPU, then cache and memory) that aborts and reverts on high
+  temperature, a verification failure or a machine check
+- Apply at boot and after resume, with a boot-loop guard
+- "Revert to stock" restores the values captured before the first change since boot
+
+## Requirements
+
+- An unlocked Xeon or Core CPU on an X99 board
+- An Arch-based distribution with systemd and a polkit agent (any major desktop)
+- Secure Boot kernel lockdown must be off, or MSR writes are refused
+
+On the test board, the BIOS "OverClocking Feature" option must stay **Disabled**:
+enabling it gave a black screen until the CMOS was cleared.
+
+## Install
+
+```sh
+git clone https://github.com/DavPow16/x99oc.git
+cd x99oc/packaging
+makepkg -si
+x99oc
+```
+
+The app asks for your password once when it opens. Stopping a stress test never
+needs one. Run `makepkg` inside `packaging/`, not in the project root.
+
+To remove it: `sudo pacman -R x99oc`. Settings in `/etc/x99oc.conf` and
+`/var/lib/x99oc/` are left behind.
+
+## Using it safely
+
+1. Raise the ratio one step at a time and run a stress test after each.
+2. Run a 60-minute test before saving a setting for boot. A pass does not
+   guarantee stability.
+3. If the machine freezes or panics, reboot. Ratios and voltages reset, and the
+   app shows what the stress test was running.
+4. To skip the saved settings once, add `x99oc.off` to the kernel command line.
+
+The kernel logs `Write to unrecognized MSR 0x150 ... CPU_OUT_OF_SPEC` when the
+tool runs. That is expected.
+
+## Configuration
+
+Optional, in `/etc/x99oc.conf`, owned by root and writable only by root:
+
+```ini
+[limits]
+offset_min_mv = -150
+offset_max_mv = 150
+volts_min = 0.80
+volts_max = 1.35
+ratios_above_stock = 5
+
+[voltage]
+# Override and adaptive-target voltages are off by default: the unit of that
+# field has not been confirmed on hardware.
+allow_unverified_target = no
+```
+
+The app manages a `[service]` section in the same file.
+
+## What has not been verified
+
+- Reapplying after suspend and resume
+- Stress test aborts caused by a verification failure or machine check
+- Cache voltage offsets, and any override or target voltage
+- Any CPU or board other than the one above
+
+Package power from RAPL reads far too low on the test board, so nothing uses it.
+
+## Notes for developers
+
+The GUI runs as your user. A root helper, started through polkit, accepts only
+named operations with validated arguments; there is no generic register access.
+
+```sh
+uv venv .venv && uv pip install --python .venv/bin/python -e '.[dev,gui]'
+.venv/bin/pytest
+.venv/bin/ruff check .
+PYTHONPATH=src .venv/bin/python -m x99oc.gui --fake   # no root or hardware needed
+```
+
+Diagnostic commands for real hardware, run with `sudo python3 -I -m <module>`:
+
+| Module | What it does |
+|---|---|
+| `x99oc.status` | Prints CPU and driver state; changes no settings |
+| `x99oc.trial` | E5-1680 v3 only: writes stock ratios, checks, reverts |
+| `x99oc.stress` | Stress test from the command line |
+
+Two behaviours found on real hardware that the code depends on:
+
+- Writing `0` to the OC mailbox max ratio leaves the CPU capped at its stock
+  maximum until reboot, so revert never writes it.
+- Killing only the `stress-ng` parent leaves its workers running.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE). The voltage offset encoding was checked
+against [intel-undervolt](https://github.com/kitsunyan/intel-undervolt).

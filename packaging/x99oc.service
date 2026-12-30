@@ -1,0 +1,16 @@
+[Unit]
+Description=Apply saved CPU overclocking settings
+ConditionKernelCommandLine=!x99oc.off
+# Start after the services that set governors, so that the saved settings win.
+After=systemd-modules-load.service power-profiles-daemon.service tuned.service auto-cpufreq.service tlp.service
+
+[Service]
+Type=oneshot
+# Stays active so that ExecStop runs on a clean shutdown.
+RemainAfterExit=yes
+ExecStart=/usr/lib/x99oc/x99oc-boot apply
+ExecStartPost=-/usr/bin/systemctl restart --no-block x99oc-confirm.timer
+ExecStop=/usr/lib/x99oc/x99oc-boot confirm
+
+[Install]
+WantedBy=multi-user.target

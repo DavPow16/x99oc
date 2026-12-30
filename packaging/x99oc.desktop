@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=x99oc
+Comment=Overclocking for X99 boards
+Exec=x99oc
+Icon=cpu
+Terminal=false
+Categories=System;Settings;
