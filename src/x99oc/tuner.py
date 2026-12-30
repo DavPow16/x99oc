@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
 
-from . import config, cpu, guard, service, watchdog
+from . import config, cpu, guard, powerlimit, service, watchdog
 from .apply import Request, apply, revert, set_power
 from .errors import ApplyError, ValidationError, X99Error
 from .hw import Hardware, LinuxHardware
@@ -48,6 +48,13 @@ class Plan:
     max_crashes: int = 20
     save: bool = False  # apply at boot if the run finds a result
     start_offset_mv: int = 0  # voltage offset of the first point tested
+    long_w: int = 0  # power and current limits for every point; 0 leaves stock
+    short_w: int = 0
+    current_a: int = 0
+
+    def limit_request(self) -> powerlimit.LimitRequest:
+        values = (self.long_w, self.short_w, self.current_a)
+        return powerlimit.LimitRequest(*(v or None for v in values))
 
 
 @dataclass(frozen=True)
@@ -208,6 +215,10 @@ def validate(plan: Plan, hw: Hardware, limits: Limits, paths: Paths) -> None:
             f"the starting offset must be {low} to {high} mV in steps of {STEP_MV}"
         )
     watchdog.temperature_limit(hw, plan.max_temp)
+    if plan.limit_request():
+        if not powerlimit.supported(info):
+            raise ValidationError("power limits can only be changed on Haswell-E")
+        powerlimit.merge(hw, powerlimit.read_raw(hw), plan.limit_request(), limits)
     if not 1 <= plan.max_hours <= 72:
         raise ValidationError("the time limit must be 1 to 72 hours")
     if not 1 <= plan.max_crashes <= 20:
@@ -492,7 +503,7 @@ class Tuner:
 
         try:
             revert(self.hw, self.paths)  # nothing set earlier may be part of the test
-            problem = self._apply(step.ratios or step.ratio, step.offset_mv)
+            problem = self._apply(step.ratios or step.ratio, step.offset_mv, plan)
             if problem:
                 return "fail", problem, None
             status = watchdog.run(
@@ -530,10 +541,14 @@ class Tuner:
             raise X99Error(f"the stress test could not run: {status['reason']}")
         return "fail", status["reason"], clocks
 
-    def _apply(self, ratios: int | list[int], offset_mv: int) -> str | None:
+    def _apply(self, ratios: int | list[int], offset_mv: int, plan: Plan) -> str | None:
         """Return why the CPU would not take the point, or None once it has."""
         ratios = [ratios] if isinstance(ratios, int) else ratios
-        request = Request(ratios, core=VoltageRequest(offset_mv=offset_mv))
+        request = Request(
+            ratios,
+            core=VoltageRequest(offset_mv=offset_mv),
+            power_limits=plan.limit_request(),
+        )
         for attempt in range(1, APPLY_ATTEMPTS + 1):
             self.heartbeat()
             try:
@@ -585,7 +600,7 @@ class Tuner:
 
     def _save_for_boot(self, record: dict, result: tuple[int, int]) -> None:
         try:
-            problem = self._apply(*result)
+            problem = self._apply(*result, Plan(**record["plan"]))
             if problem:
                 raise X99Error(problem)
             # Tuning went back to stock power settings; keep the ones saved earlier.

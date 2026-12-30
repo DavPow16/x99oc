@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import cpu, mailbox, power
+from . import cpu, mailbox, power, powerlimit
 from .errors import MailboxError, StateError, UnsupportedError
 from .hw import Hardware
 
@@ -60,6 +60,7 @@ class Stock:
     ratio_high: int | None
     domains: dict[int, int] | None  # raw mailbox data; None if the mailbox does not answer
     power: power.Snapshot
+    limits: dict[int, int] | None = None  # raw power and current limit registers
 
 
 def load_stock(paths: Paths) -> Stock | None:
@@ -75,6 +76,8 @@ def load_stock(paths: Paths) -> Stock | None:
             d["ratio_high"],
             None if domains is None else {int(k): v for k, v in domains.items()},
             power.Snapshot.from_dict(d["power"]),
+            # Absent in a capture made by an earlier version during this boot.
+            None if d.get("limits") is None else {int(k): v for k, v in d["limits"].items()},
         )
     except (ValueError, KeyError, TypeError) as e:
         raise StateError(f"{paths.stock} is damaged; reboot before changing settings") from e
@@ -84,6 +87,10 @@ def capture_stock(hw: Hardware, info: cpu.CpuInfo, paths: Paths) -> Stock:
     """Return the stock values, saving them first if this boot has none. Caller holds the lock."""
     existing = load_stock(paths)
     if existing:
+        # A version that did not capture the limits never wrote them either.
+        if existing.limits is None and powerlimit.supported(info):
+            existing.limits = powerlimit.read_raw(hw)
+            _save_stock(existing, paths)
         return existing
     try:
         domains = {d: mailbox.transact(hw, mailbox.READ, d) for d in (mailbox.CORE, mailbox.CACHE)}
@@ -94,7 +101,13 @@ def capture_stock(hw: Hardware, info: cpu.CpuInfo, paths: Paths) -> Stock:
         ratio_high=hw.read_msr(0, cpu.TURBO_RATIO_HIGH) if info.cores > 8 else None,
         domains=domains,
         power=power.snapshot(hw),
+        limits=powerlimit.read_raw(hw) if powerlimit.supported(info) else None,
     )
+    _save_stock(stock, paths)
+    return stock
+
+
+def _save_stock(stock: Stock, paths: Paths) -> None:
     write_durably(
         paths.stock,
         json.dumps(
@@ -103,7 +116,7 @@ def capture_stock(hw: Hardware, info: cpu.CpuInfo, paths: Paths) -> Stock:
                 "ratio_high": stock.ratio_high,
                 "domains": stock.domains,
                 "power": stock.power.to_dict(),
+                "limits": stock.limits,
             }
         ),
     )
-    return stock

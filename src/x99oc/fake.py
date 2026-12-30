@@ -32,6 +32,10 @@ class FakeHardware:
             0x1B1: 48 << 16,
             0x1A2: 89 << 16,
             0x690: 0,
+            # As read on the X99: 1/8 W units, 140/168 W, 175 A, nothing locked.
+            0x606: 0xA0E03,
+            0x610: 0x0007854000158460,
+            0x601: 0x10141400000578,
         }
         self.domains = {mailbox.CORE: 0, mailbox.CACHE: 0}  # as read on the X99 at stock
         self.mailbox_reply = 0

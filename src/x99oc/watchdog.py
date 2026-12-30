@@ -19,12 +19,12 @@ from pathlib import Path
 from statistics import mean, median
 from typing import Protocol
 
-from . import cpu, mailbox
+from . import cpu, mailbox, powerlimit
 from .apply import APERF, MPERF, revert
 from .errors import ValidationError, X99Error
 from .guard import BOOT_ID
 from .hw import Hardware, LinuxHardware
-from .state import Paths, locked, write_durably
+from .state import Paths, load_stock, locked, write_durably
 
 UNIT = "x99oc-stress"
 TUNE_UNIT = "x99oc-tune"  # runs `run` in its own process
@@ -222,6 +222,8 @@ def describe_settings(settings: dict) -> str:
             parts.append(f"{name} {mode} {data.target / 1024:.3f} V")
         if data.offset:
             parts.append(f"{name} offset {data.offset / 1.024:.0f} mV")
+    if limits := settings.get("limits"):
+        parts.append(f"limits {limits['long_w']}/{limits['short_w']} W, {limits['current_a']} A")
     return ", ".join(parts)
 
 
@@ -299,6 +301,11 @@ def _settings(hw: Hardware, paths: Paths, info: cpu.CpuInfo) -> dict:
             settings["mailbox"] = [mailbox.transact(hw, mailbox.READ, d) for _, d in DOMAINS]
         except X99Error:
             settings["mailbox"] = None
+        stock = load_stock(paths)
+        if stock and stock.limits:
+            now = powerlimit.read_raw(hw)
+            if now != stock.limits:  # worth saying only when raised or lowered
+                settings["limits"] = powerlimit.describe(hw, now)
     return settings
 
 

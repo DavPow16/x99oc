@@ -32,6 +32,10 @@ from .client import Client
 from .graph import Graph
 
 UNCHANGED = "unchanged"
+LIMIT_WARNING = (
+    "Raised power or current limits let the board's voltage regulators supply more than "
+    "stock. The app cannot measure their temperature, so make sure they have airflow."
+)
 
 
 def label(text: str = "") -> QLabel:
@@ -57,6 +61,9 @@ def summary(saved: dict) -> str:
             parts.append(f"{domain} {mode} {saved[f'{domain}_volts']:.3f} V")
         if saved[f"{domain}_offset_mv"] is not None:
             parts.append(f"{domain} offset {saved[f'{domain}_offset_mv']:.0f} mV")
+    for name, title, unit, *_ in LIMIT_FIELDS:
+        if saved[name]:
+            parts.append(f"{title.lower()} limit {saved[name]}{unit}")
     if saved["governor"]:
         parts.append(f"governor {saved['governor']}")
     if saved["mode"]:
@@ -112,6 +119,43 @@ class VoltageBox(QGroupBox):
                 "volts": self.volts.value(),
             }
         return wanted
+
+
+LIMIT_FIELDS = (
+    ("long_w", "Long-term power", " W", "power", "w"),
+    ("short_w", "Short-term power", " W", "power", "w"),
+    ("current_a", "Current", " A", "current", "a"),
+)
+
+
+class LimitSpins:
+    """One spin box per power or current limit."""
+
+    def __init__(self):
+        self.spins = {
+            name: QSpinBox(singleStep=5, suffix=unit) for name, _, unit, *_ in LIMIT_FIELDS
+        }
+
+    def add_to(self, form: QFormLayout) -> None:
+        for name, title, *_ in LIMIT_FIELDS:
+            form.addRow(title, self.spins[name])
+
+    def set_range(self, limits: dict, unchanged: bool = False) -> None:
+        """With `unchanged`, one step below the range stands for leaving stock."""
+        for name, _, _, kind, unit in LIMIT_FIELDS:
+            low, high = limits[f"{kind}_min_{unit}"], limits[f"{kind}_max_{unit}"]
+            spin = self.spins[name]
+            spin.setRange(low - 5 if unchanged else low, high)
+            if unchanged:
+                spin.setSpecialValueText(UNCHANGED)
+                spin.setValue(low - 5)
+
+    def values(self) -> dict:
+        return {
+            name: spin.value()
+            for name, spin in self.spins.items()
+            if not (spin.specialValueText() and spin.value() == spin.minimum())
+        }
 
 
 class MainWindow(QMainWindow):
@@ -206,6 +250,12 @@ class MainWindow(QMainWindow):
         layout.addLayout(row)
         self.voltage_note = label()
         layout.addWidget(self.voltage_note)
+        self.limit_box = QGroupBox("Change power and current limits")
+        self.limit_box.setCheckable(True)
+        self.limit_box.setChecked(False)
+        self.limit_spins = LimitSpins()
+        self.limit_spins.add_to(QFormLayout(self.limit_box))
+        layout.addWidget(self.limit_box)
         self.apply_button = QPushButton("Apply")
         self.apply_button.clicked.connect(self._apply)
         layout.addWidget(self.apply_button)
@@ -308,6 +358,8 @@ class MainWindow(QMainWindow):
         form.addRow("Starting voltage offset", self.tune_start_offset)
         form.addRow(self.offset_label, self.tune_offset)
         form.addRow("Abort and revert at", self.tune_temp)
+        self.tune_limits = LimitSpins()
+        self.tune_limits.add_to(form)
         form.addRow("Time limit", self.tune_hours)
         form.addRow("Crash limit", self.tune_crashes)
         form.addRow("", self.tune_save)
@@ -432,6 +484,8 @@ class MainWindow(QMainWindow):
         )
         if first:
             self.message.setText("Ready.")
+            if s["power_limits"]:
+                self.limit_spins.set_range(s["limits"])
             self._build_ratios()
             self._build_tune()
         self._show_overclock(info)
@@ -472,6 +526,9 @@ class MainWindow(QMainWindow):
         now = s["ratios"][-1]  # the all-core ratio
         self.tune_ratio.setValue(now)
         self.tune_max_ratio.setValue(min(now + 2, top))
+        self.tune_limits.set_range(s["limits"], unchanged=True)
+        for spin in self.tune_limits.spins.values():
+            spin.setEnabled(s["power_limits"] is not None)
         self._goal_changed()
 
     def _show_tune(self, data: dict) -> None:
@@ -522,6 +579,10 @@ class MainWindow(QMainWindow):
             "A hang may need you to press reset. A passed result is not a guarantee of "
             "stability."
         )
+        limits = self.tune_limits.values()
+        args |= limits
+        if limits:
+            text += f"\n\n{LIMIT_WARNING}"
         if args["goal"] == "cores":
             text += (
                 "\n\nA ratio for fewer cores counts only if the measured clock reached it, "
@@ -580,6 +641,18 @@ class MainWindow(QMainWindow):
             "only the offset can be changed."
         )
         self.voltage_note.setVisible(not allowed)
+        limits = s["power_limits"]
+        self.limit_box.setEnabled(limits is not None)
+        if limits:
+            lines.append(
+                f"Power limits {limits['long_w']} W long, {limits['short_w']} W short; "
+                f"current {limits['current_a']} A"
+            )
+            self.now_set.setText("\n".join(lines))
+            for name, spin in self.limit_spins.spins.items():
+                spin.setEnabled(not limits[f"{name}_locked"])
+                if not self.limit_box.isChecked():
+                    spin.setValue(limits[name])
 
     def _show_power(self, data: dict) -> None:
         chosen = self.governor.currentText()
@@ -675,6 +748,7 @@ class MainWindow(QMainWindow):
                 self.message.setText(done + extra)
                 # Ticked boxes would otherwise keep old values and resend them.
                 self.core_voltage.setChecked(False)
+                self.limit_box.setChecked(False)
                 self.cache_voltage.setChecked(False)
             self._enable()
             self.refresh()
@@ -693,6 +767,8 @@ class MainWindow(QMainWindow):
             wanted = box.request()
             if wanted:
                 args[name] = wanted
+        if self.limit_box.isEnabled() and self.limit_box.isChecked():
+            args["power_limits"] = self.limit_spins.values()
         return args
 
     def _apply(self) -> None:

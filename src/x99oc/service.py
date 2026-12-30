@@ -7,7 +7,7 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Protocol
 
-from . import config, cpu, guard, mailbox, power, watchdog
+from . import config, cpu, guard, mailbox, power, powerlimit, watchdog
 from .apply import Request, apply, revert, set_power
 from .errors import ApplyError, UnsupportedError, X99Error
 from .hw import Hardware, LinuxHardware
@@ -40,11 +40,17 @@ class Saved:
     min_khz: int | None = None
     max_khz: int | None = None
     epb: int | None = None
+    long_w: int | None = None
+    short_w: int | None = None
+    current_a: int | None = None
     tested_minutes: int = 0  # longest stress pass of these values since boot
 
     def voltage(self, name: str) -> VoltageRequest | None:
         values = [getattr(self, f"{name}_{key}") for key in ("override", "volts", "offset_mv")]
         return None if all(v is None for v in values) else VoltageRequest(*values)
+
+    def limit_request(self) -> powerlimit.LimitRequest:
+        return powerlimit.LimitRequest(self.long_w, self.short_w, self.current_a)
 
     def power(self) -> power.PowerRequest:
         names = [f.name for f in fields(power.PowerRequest)]
@@ -70,7 +76,14 @@ def current(hw: Hardware, paths: Paths = Paths()) -> Saved:
             except X99Error:
                 pass
         snapshot = power.snapshot(hw)
+        limits = powerlimit.read_raw(hw) if powerlimit.supported(info) else None
     if stock:
+        if limits and stock.limits:
+            now_set = powerlimit.describe(hw, limits)
+            before = powerlimit.describe(hw, stock.limits)
+            for name in powerlimit.FIELDS:
+                if now_set[name] != before[name]:
+                    setattr(result, name, now_set[name])
         if ratios != cpu.unpack_ratios(stock.ratio_low, stock.ratio_high or 0, info.cores):
             result.ratios = ratios
         for name, domain in DOMAINS:
@@ -203,8 +216,9 @@ def boot(
 
     def action() -> None:
         try:
-            if saved.ratios or any(voltages.values()):
-                request = Request(saved.ratios, **voltages)
+            wanted = saved.limit_request()
+            if saved.ratios or any(voltages.values()) or wanted:
+                request = Request(saved.ratios, **voltages, power_limits=wanted)
                 apply(hw, request, paths, cfg.limits, observe=print)  # for the journal
             set_power(hw, saved.power(), paths)
         except Exception:

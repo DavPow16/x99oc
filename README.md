@@ -33,6 +33,9 @@ crashed after 57, and 42x caused a kernel panic. Your chip will differ.
 - Apply at boot and after resume, with a boot-loop guard
 - Auto tune: searches for the highest all-core ratio or the lowest core voltage offset,
   and carries on after crashes (new, never run on real hardware)
+- Package power and current limits on Haswell-E (new, never written on real hardware).
+  Raising them asks more of the board's voltage regulators, whose temperature the app
+  cannot see
 - "Revert to stock" restores the values captured before the first change since boot
 
 ## Requirements
@@ -95,6 +98,10 @@ offset_max_mv = 150
 volts_min = 0.80
 volts_max = 1.35
 ratios_above_stock = 5
+power_min_w = 70
+power_max_w = 250
+current_min_a = 100
+current_max_a = 220
 
 [voltage]
 # Override and adaptive-target voltages are off by default: the unit of that

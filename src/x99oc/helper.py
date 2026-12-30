@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from typing import IO, Protocol
 
-from . import config, cpu, mailbox, power, service, tuner, watchdog
+from . import config, cpu, mailbox, power, powerlimit, service, tuner, watchdog
 from .apply import APERF, MPERF, Request, apply, revert, set_power
 from .errors import UnsupportedError, ValidationError, X99Error
 from .guard import BOOT_ID
@@ -223,6 +223,9 @@ class Helper:
             "stock_ratios": stock_ratios,
             "changed_since_boot": stock is not None,
             "mailbox": domains,
+            "power_limits": powerlimit.describe(hw, powerlimit.read_raw(hw))
+            if powerlimit.supported(info)
+            else None,
             "power": {
                 "mode": snapshot.mode,
                 "turbo": None if snapshot.no_turbo is None else not snapshot.no_turbo,
@@ -250,7 +253,7 @@ class Helper:
             raise X99Error("a stress test is running; stop it first")
 
     def apply(self, args: object) -> dict:
-        args = _only(args, "ratios", "core", "cache", "experimental_ok")
+        args = _only(args, "ratios", "core", "cache", "power_limits", "experimental_ok")
         self._refuse_during_stress()
         info = cpu.detect(self.hw)
         if not info.tested and not _flag(args, "experimental_ok"):
@@ -277,9 +280,16 @@ class Helper:
                     "(see [voltage] in /etc/x99oc.conf)"
                 )
             voltages[name] = request
-        if ratios is None and not voltages:
+        wanted_limits = None
+        if args.get("power_limits") is not None:
+            given = _only(args["power_limits"], *powerlimit.FIELDS)
+            wanted_limits = powerlimit.LimitRequest(
+                **{name: _number(given, name, int) for name in powerlimit.FIELDS}
+            )
+        if ratios is None and not voltages and not wanted_limits:
             raise ValidationError("nothing to apply")
-        measured = apply(self.hw, Request(ratios, **voltages), self.paths, cfg.limits)
+        request = Request(ratios, **voltages, power_limits=wanted_limits)
+        measured = apply(self.hw, request, self.paths, cfg.limits)
         return {"measured_mhz": None if measured is None else round(measured)}
 
     def set_power(self, args: object) -> dict:
@@ -334,7 +344,7 @@ class Helper:
     def tune_start(self, args: object) -> dict:
         numbers = ("ratio", "max_ratio", "offset_limit_mv", "start_offset_mv", "max_temp")
         numbers += ("max_hours", "max_crashes")
-        args = _only(args, "goal", *numbers, "save", "experimental_ok")
+        args = _only(args, "goal", *numbers, *powerlimit.FIELDS, "save", "experimental_ok")
         self._refuse_during_stress()
         if not cpu.detect(self.hw).tested and not _flag(args, "experimental_ok"):
             raise UnsupportedError("untested hardware: confirm that this is experimental")
@@ -342,6 +352,8 @@ class Helper:
         missing = [name for name, value in values.items() if value is None]
         if missing:
             raise ValidationError(f"missing: {', '.join(missing)}")
+        for name in powerlimit.FIELDS:
+            values[name] = _number(args, name, int) or 0
         plan = tuner.Plan(_text(args, "goal"), save=bool(_flag(args, "save")), **values)
         self.tuning.start(plan)
         return {}

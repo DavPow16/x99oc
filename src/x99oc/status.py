@@ -57,7 +57,7 @@ def report(hw: Hardware, paths: Paths = Paths()) -> str:
             )
             lines.append(f"overclocking: {info.lock_reason or 'unlocked'}")
             item("ratios by active cores", lambda: cpu.read_ratios(hw, info))
-        for reg in (0xCE, 0x194, 0x1AD, 0x1AE, 0x1AF, 0x690):
+        for reg in (0xCE, 0x194, 0x1AD, 0x1AE, 0x1AF, 0x690, 0x606, 0x610, 0x601):
             item(f"MSR {reg:#x}", msr(reg))
         item("mailbox core", lambda: domain(mailbox.CORE))
         item("mailbox cache", lambda: domain(mailbox.CACHE))

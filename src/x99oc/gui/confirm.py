@@ -23,4 +23,11 @@ def reasons(system: dict, args: dict) -> list[str]:
         )
         if raised:
             found.append(f"This raises the {domain} voltage.")
+    now = system.get("power_limits")
+    wanted = args.get("power_limits") or {}
+    if now and any(value > now[name] for name, value in wanted.items()):
+        found.append(
+            "This raises a power or current limit. The board's voltage regulators will supply "
+            "more, and the app cannot measure their temperature."
+        )
     return found

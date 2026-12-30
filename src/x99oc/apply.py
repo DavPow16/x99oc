@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from statistics import median
 
-from . import cpu, mailbox, power
+from . import cpu, mailbox, power, powerlimit
 from .errors import ApplyError, UnsupportedError, VerifyError
 from .hw import Hardware
 from .limits import Limits, VoltageRequest, check_ratios, merge_voltage
@@ -22,6 +22,7 @@ class Request:
     ratios: list[int] | None = None  # one all-core value or one per active-core count
     core: VoltageRequest | None = None
     cache: VoltageRequest | None = None
+    power_limits: powerlimit.LimitRequest | None = None
 
 
 def apply(
@@ -40,11 +41,19 @@ def apply(
         info.require_unlocked()
         stock = capture_stock(hw, info, paths)
         ratios, domains = _plan(hw, info, stock, req, limits)
+        registers: dict[int, int] = {}
+        if req.power_limits:
+            if not powerlimit.supported(info):
+                raise UnsupportedError("power limits can only be changed on Haswell-E")
+            current = powerlimit.read_raw(hw)
+            registers = powerlimit.merge(hw, current, req.power_limits, limits)
         step = "start"
         try:
             step = "mailbox"
             for domain, data in domains.items():
                 _write_domain(hw, domain, data)
+            step = "power limits"
+            powerlimit.write(hw, registers)
             if ratios is None:
                 return
             step = "turbo ratios"
@@ -235,6 +244,8 @@ def _revert(hw: Hardware, info: cpu.CpuInfo, stock: Stock) -> list[str]:
             ("semaphore", lambda: _signal(hw, info)),
             ("driver reload", lambda: power.reload_driver(hw, power.pstate_mode(hw))),
         ]
+    for reg, value in (stock.limits or {}).items():
+        steps.append((f"limit MSR {reg:#x}", _restore_limit(hw, reg, value)))
     steps.append(("power settings", lambda: power.restore(hw, stock.power)))
     return _collect(steps)
 
@@ -261,3 +272,12 @@ def _collect(steps) -> list[str]:
         except Exception as e:
             errors.append(f"{name}: {e}")
     return errors
+
+
+def _restore_limit(hw: Hardware, reg: int, value: int) -> Callable[[], None]:
+    def restore() -> None:
+        # Unchanged registers, locked ones included, are not written.
+        if hw.read_msr(0, reg) != value:
+            powerlimit.write(hw, {reg: value})
+
+    return restore

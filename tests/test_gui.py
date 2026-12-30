@@ -209,6 +209,30 @@ def test_auto_tune_offers_the_ratios_for_fewer_cores(app, window):
     wait(app, lambda: "for 6 cores" in window.tune_text.text())
 
 
+def test_raising_the_current_limit(app, window):
+    asked = []
+    window.ask = lambda title, text: asked.append(text) or True
+    wait(app, lambda: window.system)
+    assert window.limit_spins.spins["current_a"].value() == 175
+    window.limit_box.setChecked(True)
+    window.limit_spins.spins["current_a"].setValue(190)
+    window.apply_button.click()
+    wait(app, lambda: window.client.idle and not window.changing)
+    wait(app, lambda: "current 190 A" in window.now_set.text())
+    assert "regulators" in asked[-1]
+
+
+def test_auto_tune_passes_only_the_chosen_limits(app, window):
+    window.ask = lambda *_: True
+    wait(app, lambda: window.system)
+    assert window.tune_limits.values() == {}
+    window.tune_limits.spins["current_a"].setValue(200)
+    window.tune_button.click()
+    wait(app, lambda: window.tune_active and window.client.idle)
+    plan = tuner.load(window.client.helper.paths)["plan"]
+    assert (plan["current_a"], plan["long_w"]) == (200, 0)
+
+
 def test_opens_on_the_tune_tab_during_a_run(app, window, tmp_path):
     window.ask = lambda *_: True
     window.tune_button.click()

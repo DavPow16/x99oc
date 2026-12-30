@@ -13,6 +13,11 @@ class Limits:
     volts_min: float = 0.80
     volts_max: float = 1.35
     ratios_above_stock: int = 5  # highest ratio = stock single-core ratio + this
+    # Package power and current limits, Haswell-E. The E5-1680 v3 stock is 140/168 W, 175 A.
+    power_min_w: int = 70
+    power_max_w: int = 250
+    current_min_a: int = 100
+    current_max_a: int = 220
 
 
 @dataclass(frozen=True)
