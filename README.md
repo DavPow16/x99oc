@@ -72,12 +72,14 @@ tool runs. That is expected.
 
 It raises the ratio (adding voltage offset only after a failure), or lowers the
 offset at one ratio, testing each point for 10 minutes per phase and the winner
-for 60. It **crashes the computer on purpose**: save your work and close everything.
+for 60. You can set the ratio and offset it starts at. A point that fails gets more
+voltage, up to your limit, before it is given up. It **crashes the computer on purpose**: save your work and close everything.
 
-It carries on by itself after a reboot, without a login, and stops after two crashes
-in a row, 6 crashes or 24 hours. While it runs it sets the kernel to reboot after a
+It carries on by itself after a reboot, without a login, and stops at the latest
+after the crash limit (20 by default) or time limit (24 hours). While it runs it sets the kernel to reboot after a
 panic and tries to arm the hardware watchdog. A hang may still need the reset button.
-Stop it from the app, or boot with `x99oc.off`.
+Stop it from the app, or boot with `x99oc.off`. While a run is on, the app opens at
+login (and asks for your password).
 
 ## Configuration
 

@@ -131,7 +131,8 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._overclock_tab(), "Overclock")
         self.tabs.addTab(self._governor_tab(), "Governor")
         self.tabs.addTab(self._stress_tab(), "Stress test")
-        self.tabs.addTab(self._tune_tab(), "Auto tune")
+        self.tune_page = self._tune_tab()
+        self.tabs.addTab(self.tune_page, "Auto tune")
         self.tabs.addTab(self._boot_tab(), "At boot")
         layout.addWidget(self.tabs)
         bottom = QHBoxLayout()
@@ -284,17 +285,19 @@ class MainWindow(QMainWindow):
         self.tune_ratio = QSpinBox(suffix="x")
         self.tune_max_ratio = QSpinBox(suffix="x")
         self.tune_offset = QSpinBox(singleStep=10, suffix=" mV")
+        self.tune_start_offset = QSpinBox(singleStep=10, suffix=" mV")
         self.tune_temp = QSpinBox(minimum=30, maximum=HIGHEST_LIMIT_C, suffix=" °C")
         self.tune_temp.setValue(DEFAULT_LIMIT_C)
         self.tune_hours = QSpinBox(minimum=1, maximum=72, suffix=" h")
         self.tune_hours.setValue(24)
         self.tune_crashes = QSpinBox(minimum=1, maximum=20)
-        self.tune_crashes.setValue(6)
+        self.tune_crashes.setValue(20)
         self.tune_save = QCheckBox("Apply the result at every boot")
         self.ratio_label, self.offset_label = QLabel(), QLabel()
         form.addRow("Goal", self.goal)
         form.addRow(self.ratio_label, self.tune_ratio)
         form.addRow("Highest ratio to try", self.tune_max_ratio)
+        form.addRow("Starting voltage offset", self.tune_start_offset)
         form.addRow(self.offset_label, self.tune_offset)
         form.addRow("Abort and revert at", self.tune_temp)
         form.addRow("Time limit", self.tune_hours)
@@ -321,7 +324,7 @@ class MainWindow(QMainWindow):
 
     def _goal_changed(self) -> None:
         ratio = self.goal.currentData() == "ratio"
-        self.ratio_label.setText("Known-good ratio to start from" if ratio else "Ratio")
+        self.ratio_label.setText("Ratio to start from" if ratio else "Ratio")
         self.offset_label.setText("Highest voltage offset" if ratio else "Lowest voltage offset")
         self.tune_max_ratio.setEnabled(ratio)
         limits = self.system["limits"] if self.system else {}
@@ -331,6 +334,10 @@ class MainWindow(QMainWindow):
         else:
             self.tune_offset.setRange(int(limits.get("offset_min_mv", -150)), -10)
             self.tune_offset.setValue(-100)
+        # Between the highest offset and none, or between none and the lowest.
+        low, high = self.tune_offset.minimum(), self.tune_offset.maximum()
+        self.tune_start_offset.setRange(0 if ratio else low, high if ratio else 0)
+        self.tune_start_offset.setValue(0)
 
     def _boot_tab(self) -> QWidget:
         page = QWidget()
@@ -374,13 +381,15 @@ class MainWindow(QMainWindow):
             self.message.setText(error)
             return
         self.last_test = result["stress"]["last"]
+        first = self.system is None and "system" in result
         if "system" in result:
-            first = self.system is None
             self.system = result["system"]
             self._show_system(first)
         self._show_telemetry(result["telemetry"])
         self._show_stress(result["stress"])
         self._show_tune(result["tune"])
+        if first and self.tune_active:
+            self.tabs.setCurrentWidget(self.tune_page)
 
     def _show_telemetry(self, data: dict) -> None:
         clocks = data["busy_mhz"]
@@ -485,6 +494,7 @@ class MainWindow(QMainWindow):
             "ratio": self.tune_ratio.value(),
             "max_ratio": self.tune_max_ratio.value(),
             "offset_limit_mv": self.tune_offset.value(),
+            "start_offset_mv": self.tune_start_offset.value(),
             "max_temp": self.tune_temp.value(),
             "max_hours": self.tune_hours.value(),
             "max_crashes": self.tune_crashes.value(),

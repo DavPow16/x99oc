@@ -81,9 +81,28 @@ def test_a_failed_point_is_never_retried():
     assert len(tried) == len(set(tried))
 
 
-def test_a_failing_start_ends_the_search():
+def test_a_failing_start_gets_every_voltage_before_the_search_ends():
     done, tried = search(ratio_plan(), lambda s: "fail")
-    assert done.result is None and len(tried) == 1
+    assert done.result is None
+    assert tried == [("baseline", 40, o) for o in (0, 10, 20, 30)]
+
+
+def test_the_search_starts_at_the_given_offset():
+    plan = ratio_plan(ratio=41, max_ratio=41, start_offset_mv=10)
+    done, tried = search(plan, lambda s: "pass")
+    assert done.result == (41, 10)
+    assert tried == [("baseline", 41, 10), ("validate", 41, 10)]
+
+
+def test_a_failed_validation_gets_more_voltage_before_a_lower_ratio():
+    def outcome(step):
+        if step.stage == "validate":
+            return "pass" if step.offset_mv >= 20 else "crash"
+        return "pass" if step.ratio <= 41 else "fail"
+
+    done, tried = search(ratio_plan(max_ratio=41), outcome)
+    assert done.result == (41, 20)
+    assert tried[-3:] == [("validate", 41, o) for o in (0, 10, 20)]
 
 
 def test_undervolt_keeps_a_margin():
@@ -213,8 +232,8 @@ def test_a_crash_is_recorded_and_the_run_carries_on(rig, hw):
     rig.fails = lambda r, o: "crash" if r > 40 else None
     rig.tuner().start(ratio_plan(offset_limit_mv=10))
     record = rig.run_until_over()
-    assert (41, 0, "crash") in results(record)
-    assert record["state"] == "stopped" and "twice in a row" in record["reason"]
+    assert results(record)[1:] == [(41, 0, "crash"), (41, 10, "crash"), (40, 0, "pass")]
+    assert record["state"] == "done" and record["result"] == [40, 0]
     assert at_stock(hw) and not rig.control.enabled
 
 
@@ -228,9 +247,9 @@ def test_the_crash_limit_stops_the_run(rig):
 
 def test_a_crash_at_the_known_good_point_stops_the_run(rig):
     rig.fails = lambda r, o: "crash"
-    rig.tuner().start(ratio_plan())
+    rig.tuner().start(ratio_plan(offset_limit_mv=10))
     record = rig.run_until_over()
-    assert results(record) == [(40, 0, "crash")]
+    assert results(record) == [(40, 0, "crash"), (40, 10, "crash")]
     assert "starting point failed" in record["reason"] and record["result"] is None
 
 
@@ -375,7 +394,11 @@ def test_a_hung_tuner_is_closed_by_post(rig, hw):
     [
         ratio_plan(goal="speed"),
         ratio_plan(ratio=20),
-        ratio_plan(max_ratio=40),
+        ratio_plan(max_ratio=39),
+        ratio_plan(start_offset_mv=40),
+        ratio_plan(start_offset_mv=15),
+        ratio_plan(start_offset_mv=-10),
+        undervolt_plan(start_offset_mv=10),
         ratio_plan(max_ratio=60),
         ratio_plan(offset_limit_mv=-10),
         ratio_plan(offset_limit_mv=25),
@@ -400,6 +423,7 @@ def test_the_helper_blocks_other_changes_and_can_stop(rig, hw, paths):
         return handle(helper, json.dumps({"id": 1, "op": op, "args": args}))
 
     numbers = {"ratio": 40, "max_ratio": 42, "offset_limit_mv": 30, "max_temp": 80}
+    numbers["start_offset_mv"] = 10
     started = call("tune-start", goal="ratio", max_hours=24, max_crashes=6, **numbers)
     assert started["ok"], started
     for op, args in (

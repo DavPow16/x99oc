@@ -5,6 +5,8 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
 
+from .. import tuner
+from ..state import Paths
 from .client import Client, HelperClient, LocalClient
 from .window import MainWindow
 
@@ -13,7 +15,6 @@ def fake_client(directory: Path) -> Client:
     from ..config import Config
     from ..fake import FakeHardware, FakeStress, FakeTuning, fake_service
     from ..helper import Helper
-    from ..state import Paths
 
     hw = FakeHardware()
 
@@ -35,7 +36,13 @@ def fake_client(directory: Path) -> Client:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="x99oc", description="X99 overclocking")
     parser.add_argument("--fake", action="store_true", help="use a fake CPU; needs no root")
+    parser.add_argument(
+        "--if-tuning", action="store_true", help="exit unless auto tuning is running (for login)"
+    )
     args, qt_args = parser.parse_known_args()
+    # Checked from the record on disk, so that no password is asked for when there is no run.
+    if args.if_tuning and not tuner.active(Paths()):
+        return 0
     app = QApplication([sys.argv[0], *qt_args])
     app.setDesktopFileName("x99oc")
     with tempfile.TemporaryDirectory() as tmp:

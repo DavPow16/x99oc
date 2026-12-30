@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=x99oc auto tuning
+Comment=Opens x99oc at login while auto tuning is running
+Exec=x99oc --if-tuning
+NoDisplay=true

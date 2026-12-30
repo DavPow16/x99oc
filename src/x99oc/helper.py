@@ -332,7 +332,8 @@ class Helper:
         return {}
 
     def tune_start(self, args: object) -> dict:
-        numbers = ("ratio", "max_ratio", "offset_limit_mv", "max_temp", "max_hours", "max_crashes")
+        numbers = ("ratio", "max_ratio", "offset_limit_mv", "start_offset_mv", "max_temp")
+        numbers += ("max_hours", "max_crashes")
         args = _only(args, "goal", *numbers, "save", "experimental_ok")
         self._refuse_during_stress()
         if not cpu.detect(self.hw).tested and not _flag(args, "experimental_ok"):

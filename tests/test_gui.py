@@ -10,8 +10,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QSettings  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFormLayout  # noqa: E402
 
+from x99oc import tuner  # noqa: E402
 from x99oc.fake import STOCK_RATIOS  # noqa: E402
-from x99oc.gui.__main__ import fake_client  # noqa: E402
+from x99oc.gui.__main__ import fake_client, main  # noqa: E402
 from x99oc.gui.client import HelperClient  # noqa: E402
 from x99oc.gui.window import MainWindow  # noqa: E402
 
@@ -178,3 +179,31 @@ def test_auto_tune_start_and_stop(app, window):
     wait(app, stopped)
     assert "stopped by the user" in window.tune_text.text()
     assert window.apply_button.isEnabled()
+
+
+def test_auto_tune_starts_at_the_chosen_offset(app, window):
+    window.ask = lambda *_: True
+    window.tune_ratio.setValue(41)
+    window.tune_max_ratio.setValue(41)
+    window.tune_start_offset.setValue(10)
+    window.tune_button.click()
+    wait(app, lambda: window.tune_active and window.client.idle)
+    plan = tuner.load(window.client.helper.paths)["plan"]
+    assert (plan["ratio"], plan["start_offset_mv"]) == (41, 10)
+
+
+def test_opens_on_the_tune_tab_during_a_run(app, window, tmp_path):
+    window.ask = lambda *_: True
+    window.tune_button.click()
+    wait(app, lambda: window.tune_active and window.client.idle)
+    settings = QSettings(str(tmp_path / "again.ini"), QSettings.Format.IniFormat)
+    again = MainWindow(window.client, settings, poll_ms=60_000)
+    wait(app, lambda: again.system and again.client.idle)
+    assert again.tabs.currentWidget() is again.tune_page
+    again.timer.stop()
+
+
+def test_login_start_does_nothing_without_a_run(monkeypatch):
+    monkeypatch.setattr("x99oc.tuner.active", lambda paths: False)
+    monkeypatch.setattr(sys, "argv", ["x99oc", "--if-tuning"])
+    assert main() == 0

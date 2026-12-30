@@ -28,4 +28,5 @@ package() {
         "$startdir/x99oc-confirm.timer"
     install -Dm644 -t "$pkgdir/usr/share/polkit-1/actions" "$startdir/org.x99oc.policy"
     install -Dm644 -t "$pkgdir/usr/share/applications" "$startdir/x99oc.desktop"
+    install -Dm644 -t "$pkgdir/etc/xdg/autostart" "$startdir/x99oc-autostart.desktop"
 }

@@ -44,8 +44,9 @@ class Plan:
     offset_limit_mv: int  # ratio goal: highest offset to add. undervolt goal: lowest to try
     max_temp: int
     max_hours: int = 24
-    max_crashes: int = 6
+    max_crashes: int = 20
     save: bool = False  # apply at boot if the run finds a result
+    start_offset_mv: int = 0  # voltage offset of the first point tested
 
 
 @dataclass(frozen=True)
@@ -68,36 +69,39 @@ class Done:
 def next_step(plan: Plan, history: list[dict]) -> Step | Done:
     """What to try next. Entries stopped by the user or the clock say nothing about a point."""
     tried = [h for h in history if h["result"] in ("pass", "fail", "crash")]
-    if not tried:
-        return Step("baseline", plan.ratio, 0)
-    if tried[0]["result"] != "pass":
-        return Done(None, "the known-good starting point failed, so something else is wrong")
     failed = [(h["ratio"], h["offset_mv"]) for h in tried if h["result"] != "pass"]
-    screened = [
-        (h["ratio"], h["offset_mv"])
-        for h in tried
-        if h["stage"] != "validate" and h["result"] == "pass"
-    ]
+    passed = [h for h in tried if h["result"] == "pass"]
+    screened = [(h["ratio"], h["offset_mv"]) for h in passed if h["stage"] != "validate"]
 
     def bad(ratio: int, offset: int) -> bool:
         """A failure also rules out higher ratios at the same or a lower voltage."""
         return any(ratio >= r and offset <= o for r, o in failed)
 
-    for h in tried:
-        if h["stage"] == "validate" and h["result"] == "pass":
+    ratio_goal = plan.goal == "ratio"
+    ceiling = plan.offset_limit_mv if ratio_goal else 0
+    if not screened:  # the starting point, with more voltage each time it fails
+        for offset in range(plan.start_offset_mv, ceiling + 1, STEP_MV):
+            if not bad(plan.ratio, offset):
+                return Step("baseline", plan.ratio, offset)
+        return Done(None, "the starting point failed at every voltage allowed")
+    for h in passed:
+        if h["stage"] == "validate":
             return Done((h["ratio"], h["offset_mv"]), "passed validation")
 
     validating = any(h["stage"] == "validate" for h in tried)
-    if plan.goal == "ratio":
+    if ratio_goal:
         if not validating:
             best_ratio, best_offset = max(screened)
             if best_ratio < plan.max_ratio:
-                for offset in range(best_offset, plan.offset_limit_mv + 1, STEP_MV):
+                for offset in range(best_offset, ceiling + 1, STEP_MV):
                     if not bad(best_ratio + 1, offset):
                         return Step("screen", best_ratio + 1, offset)
-        good = [p for p in screened if not bad(*p)]
-        if good:
-            return Step("validate", *max(good))
+        # Best ratio first, with all the voltage allowed before giving it up.
+        for ratio in sorted({r for r, _ in screened}, reverse=True):
+            lowest = min(o for r, o in screened if r == ratio)
+            for offset in range(lowest, ceiling + 1, STEP_MV):
+                if not bad(ratio, offset):
+                    return Step("validate", ratio, offset)
     else:
         lowest = min(offset for _, offset in screened)
         if not validating:
@@ -126,12 +130,17 @@ def validate(plan: Plan, hw: Hardware, limits: Limits, paths: Paths) -> None:
     if plan.offset_limit_mv % STEP_MV:
         raise ValidationError(f"the offset limit must be a multiple of {STEP_MV} mV")
     if plan.goal == "ratio":
-        if plan.max_ratio <= plan.ratio:
-            raise ValidationError("the highest ratio must be above the starting ratio")
+        if plan.max_ratio < plan.ratio:
+            raise ValidationError("the highest ratio must not be below the starting ratio")
         if not 0 <= plan.offset_limit_mv <= limits.offset_max_mv:
             raise ValidationError(f"the offset limit must be 0 to {limits.offset_max_mv} mV")
     elif not limits.offset_min_mv <= plan.offset_limit_mv < 0:
         raise ValidationError(f"the offset limit must be {limits.offset_min_mv} mV up to below 0")
+    low, high = (0, plan.offset_limit_mv) if plan.goal == "ratio" else (plan.offset_limit_mv, 0)
+    if plan.start_offset_mv % STEP_MV or not low <= plan.start_offset_mv <= high:
+        raise ValidationError(
+            f"the starting offset must be {low} to {high} mV in steps of {STEP_MV}"
+        )
     watchdog.temperature_limit(hw, plan.max_temp)
     if not 1 <= plan.max_hours <= 72:
         raise ValidationError("the time limit must be 1 to 72 hours")
@@ -163,6 +172,7 @@ def load(paths: Paths) -> dict | None:
 
 def save(paths: Paths, record: dict) -> None:
     write_durably(record_file(paths), json.dumps(record))
+    record_file(paths).chmod(0o644)
 
 
 def active(paths: Paths) -> bool:
@@ -375,8 +385,6 @@ class Tuner:
             crashes = [h for h in history if h["result"] == "crash"]
             if len(crashes) >= plan.max_crashes:
                 return self._end(record, "stopped", f"reached {plan.max_crashes} crashes")
-            if [h["result"] for h in history[-2:]] == ["crash", "crash"]:
-                return self._end(record, "stopped", "crashed twice in a row")
             step = next_step(plan, history)
             if isinstance(step, Done):
                 return self._end(record, "done", step.reason, step.result)
