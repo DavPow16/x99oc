@@ -93,6 +93,40 @@ def test_a_failed_apply_is_tried_again_next_boot(hw, paths, boot_service):
     assert boot(hw, paths, boot_service) == "applied"
 
 
+def test_boot_retries_a_clock_that_does_not_take_at_first(hw, paths, boot_service):
+    apply(hw, Request([39]), paths)
+    boot_service.install()
+    guard.confirm(hw, paths)
+    reboot(hw, paths, "boot-2")
+    hw.ignore_new_ratios = True
+    sleep, waits = hw.sleep, []
+
+    def recover_while_waiting(seconds):
+        if seconds == service.RETRY_SECONDS:
+            waits.append(paths.pending.exists())
+            hw.ignore_new_ratios = False
+        sleep(seconds)
+
+    hw.sleep = recover_while_waiting
+    assert boot(hw, paths, boot_service) == "applied"
+    assert waits == [False]  # a shutdown while waiting must not count as a crash
+    assert hw.active_ratios == [39] * 8
+    assert paths.pending.exists()
+
+
+def test_boot_stops_retrying(hw, paths, boot_service, capsys):
+    apply(hw, Request([39]), paths)
+    boot_service.install()
+    guard.confirm(hw, paths)
+    reboot(hw, paths, "boot-2")
+    hw.ignore_new_ratios = True
+    with pytest.raises(X99Error, match="verify"):
+        boot(hw, paths, boot_service)
+    assert capsys.readouterr().out.count("trying again") == service.ATTEMPTS - 1
+    assert hw.msr[0x1AD] == STOCK_RATIOS
+    assert not paths.pending.exists()
+
+
 def test_install_that_does_not_apply_is_undone(hw, paths, boot_service):
     apply(hw, Request([39]), paths)
     hw.ignore_new_ratios = True

@@ -9,13 +9,15 @@ from typing import Protocol
 
 from . import config, cpu, guard, mailbox, power, watchdog
 from .apply import Request, apply, revert, set_power
-from .errors import UnsupportedError, X99Error
+from .errors import ApplyError, UnsupportedError, X99Error
 from .hw import Hardware, LinuxHardware
 from .limits import VoltageRequest
 from .state import Paths, load_stock, locked, write_durably
 
 UNIT = "x99oc.service"
 RESUME_UNIT = "x99oc-resume.service"
+ATTEMPTS = 3
+RETRY_SECONDS = 10
 DOMAINS = (("core", mailbox.CORE), ("cache", mailbox.CACHE))
 
 
@@ -208,8 +210,17 @@ def boot(
             guard.clear(paths)
             raise
 
-    if not guard.guarded(hw, action, paths):
-        return "NOT applied: an earlier boot with these settings did not stay up"
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            if not guard.guarded(hw, action, paths):
+                return "NOT applied: an earlier boot with these settings did not stay up"
+            break
+        except ApplyError as e:
+            # Seen once after a cold boot: the CPU held 38x, and a later apply reached 40x.
+            if attempt == ATTEMPTS or e.step != "verify" or e.revert_errors:
+                raise
+            print(f"attempt {attempt} of {ATTEMPTS}: {e}; trying again in {RETRY_SECONDS} s")
+            hw.sleep(RETRY_SECONDS)
     return "applied"
 
 
