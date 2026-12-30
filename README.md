@@ -8,7 +8,7 @@ core and cache voltage, CPU governor, stress testing and apply-at-boot.
 
 ## Tested hardware
 
-Developed and tested on one machine: a Machinist E5-MR9A PRO MAX with a Xeon
+Developed and tested on one machine: a Machinist E5-MR9A with a Xeon
 E5-1680 v3 (Haswell-EP), running CachyOS with `intel_pstate`.
 
 Other unlocked CPUs and boards are allowed after an "experimental" confirmation,
@@ -35,9 +35,6 @@ test and 42x caused a kernel panic. Your chip will differ.
 - An unlocked Xeon or Core CPU on an X99 board
 - An Arch-based distribution with systemd and a polkit agent (any major desktop)
 - Secure Boot kernel lockdown must be off, or MSR writes are refused
-
-On the test board, the BIOS "OverClocking Feature" option must stay **Disabled**:
-enabling it gave a black screen until the CMOS was cleared.
 
 ## Install
 
