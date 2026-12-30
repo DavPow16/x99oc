@@ -78,9 +78,9 @@ def test_overrun_aborts(hw, system, paths):
 def test_new_machine_check_aborts(hw, system, paths, monkeypatch):
     start = system.start_stress
 
-    def start_then_fail(phase, seconds, log):
+    def start_then_fail(phase, seconds, log, cpus):
         system.kernel.append("mce: [Hardware Error]: Machine check events logged")
-        return start(phase, seconds, log)
+        return start(phase, seconds, log, cpus)
 
     monkeypatch.setattr(system, "start_stress", start_then_fail)
     aborted(hw, system, paths, "machine check")
@@ -172,10 +172,10 @@ def test_both_phases_run_for_the_preset(hw, system, paths):
 def test_a_cache_phase_failure_reverts(hw, system, paths, monkeypatch):
     start = system.start_stress
 
-    def fail_in_cache(phase, seconds, log):
+    def fail_in_cache(phase, seconds, log, cpus):
         if phase == "cache":
             system.output = "stress-ng: fail:  [9] stream: checksum failure\n"
-        return start(phase, seconds, log)
+        return start(phase, seconds, log, cpus)
 
     monkeypatch.setattr(system, "start_stress", fail_in_cache)
     status = watchdog.run(hw, system, 1, paths=paths, test="both")
@@ -224,3 +224,55 @@ def test_a_pass_from_an_earlier_boot_does_not_count_as_tested(hw, system, paths)
     hw.boot_id = "boot-2"
     assert service.current(hw, paths).tested_minutes == 0
     assert watchdog.read_status(paths, "boot-2")["state"] == "passed"
+
+
+def test_light_load_covers_every_core_at_each_higher_ratio():
+    cpus = list(range(8))
+    slots = watchdog.light_slots(cpus, [42, 42, 41, 40, 40, 40, 40, 40])
+    assert {len(s) for s in slots} == {1, 2, 3}
+    for n in (1, 2, 3):
+        assert {c for s in slots if len(s) == n for c in s} == set(cpus)
+    assert {len(s) for s in watchdog.light_slots(cpus, [40] * 8)} == {1, 2}
+
+
+def test_physical_cpus_skips_the_second_thread(hw):
+    assert watchdog.physical_cpus(hw) == list(range(8))
+
+
+def test_light_phase_records_the_clock_per_active_cores(hw, paths):
+    apply(hw, Request(ratios=[42, 41, 40, 40, 40, 40, 40, 40]), paths)
+    system = FakeSystem(hw)
+    status = watchdog.run(hw, system, 1, paths=paths, test="light")
+    assert status["state"] == "passed"
+    assert status["light_mhz"] == {"1": 4200, "2": 4100}
+    assert [len(c) for c in system.loads] == [1] * 8 + [2] * 4
+
+
+def test_a_light_load_failure_reverts_and_names_the_core(hw, system, paths, monkeypatch):
+    start = system.start_stress
+
+    def fail_on_core_3(phase, seconds, log, cpus):
+        if cpus == [3]:
+            system.output = "stress-ng: fail:  [9] matrixprod: result mismatch\n"
+        return start(phase, seconds, log, cpus)
+
+    monkeypatch.setattr(system, "start_stress", fail_on_core_3)
+    status = watchdog.run(hw, system, 1, paths=paths, test="light")
+    assert status["state"] == "aborted" and status["light_cpus"] == [3]
+    assert hw.msr[0x1AD] == STOCK_RATIOS
+
+
+def test_light_load_command_is_pinned(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(watchdog.subprocess, "Popen", lambda command, **_: seen.append(command))
+    watchdog.LinuxSystem().start_stress("light", 5, tmp_path / "log", [2, 3])
+    assert seen[0][seen[0].index("--taskset") + 1] == "2,3"
+    assert seen[0][seen[0].index("--cpu") + 1] == "2"
+
+
+def test_per_core_ratios_count_as_tested_only_with_the_light_load(hw, paths):
+    apply(hw, Request(ratios=[41, 40, 40, 40, 40, 40, 40, 40]), paths)
+    watchdog.run(hw, FakeSystem(hw), 1, paths=paths, test="both")
+    assert service.current(hw, paths).tested_minutes == 0
+    watchdog.run(hw, FakeSystem(hw), 1, paths=paths, test="all")
+    assert service.current(hw, paths).tested_minutes == 1

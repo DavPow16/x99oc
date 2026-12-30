@@ -46,6 +46,7 @@ class FakeHardware:
         self.clock = 0.0
         self.counters = {c: [0, 0] for c in range(self.threads)}  # MPERF, APERF
         self.loaded = False
+        self.load_cores: int | None = None  # None: a load uses every core
         self.boot_id = "boot-1"
         self.sys: dict[str, str] = {power.PSTATE: mode, power.NO_TURBO: "0"}
         self._reset_power()
@@ -100,6 +101,10 @@ class FakeHardware:
             return self.boot_id
         if path.endswith("cpuinfo_max_freq"):
             return str(self.linux_max)
+        if path.endswith("topology/physical_package_id"):
+            return "0"
+        if path.endswith("topology/core_id"):
+            return str(int(path.split("/")[-3].removeprefix("cpu")) % self.cores)
         return self.sys[path]
 
     def write(self, path: str, value: str) -> None:
@@ -127,7 +132,7 @@ class FakeHardware:
         self.clock += seconds
         ratio = self.base
         if self.sys[power.NO_TURBO] == "0":
-            ratio = self.active_ratios[-1 if self.loaded else 0]
+            ratio = self.active_ratios[(self.load_cores or self.cores) - 1 if self.loaded else 0]
             limit = mailbox.DomainData.decode(self.domains[mailbox.CORE]).max_ratio
             ratio = min(ratio, limit or ratio)
             if self.capped:
@@ -183,12 +188,13 @@ class FakeHardware:
 
 
 class FakeProcess:
-    def __init__(self, hw: FakeHardware, seconds: float, exit_code: int):
+    def __init__(self, hw: FakeHardware, seconds: float, exit_code: int, cores: int | None):
         self.hw = hw
         self.end = hw.clock + seconds
         self.exit_code = exit_code
         self.killed = False
         hw.loaded = True
+        hw.load_cores = cores
 
     def poll(self) -> int | None:
         if self.killed or self.hw.clock >= self.end:
@@ -212,12 +218,14 @@ class FakeSystem:
         self.kernel: list[str] = []
         self.process: FakeProcess | None = None
         self.phases: list[str] = []
+        self.loads: list[list[int] | None] = []
 
-    def start_stress(self, phase, seconds, log):
+    def start_stress(self, phase, seconds, log, cpus=None):
         self.phases.append(phase)
+        self.loads.append(cpus)
         log.write_text(self.output)
         duration = seconds if self.duration is None else self.duration
-        self.process = FakeProcess(self.hw, duration, self.exit_code)
+        self.process = FakeProcess(self.hw, duration, self.exit_code, cpus and len(cpus))
         return self.process
 
     def kernel_mark(self) -> str:

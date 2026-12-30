@@ -34,8 +34,17 @@ PRESETS_MIN = (1, 10, 60)
 PHASES = {
     "cpu": ["--cpu", "0", "--cpu-method", "matrixprod"],
     "cache": ["--stream", "0"],
+    # One or two threads at a time, pinned, to reach the turbo ratios for few active cores.
+    "light": ["--cpu-method", "matrixprod"],
 }
-TESTS = {"both": ("cpu", "cache"), "cpu": ("cpu",), "cache": ("cache",)}
+TESTS = {
+    "all": ("cpu", "cache", "light"),
+    "both": ("cpu", "cache"),
+    "cpu": ("cpu",),
+    "cache": ("cache",),
+    "light": ("light",),
+}
+MIN_SLOT_S = 3
 DEFAULT_LIMIT_C = 80
 HIGHEST_LIMIT_C = 90
 TJMAX_MARGIN_C = 5
@@ -58,7 +67,12 @@ class Process(Protocol):
 class System(Protocol):
     """What the watchdog needs besides the hardware."""
 
-    def start_stress(self, phase: str, seconds: int, log: Path) -> Process: ...
+    def start_stress(
+        self, phase: str, seconds: int, log: Path, cpus: list[int] | None = None
+    ) -> Process:
+        """`cpus`: load only these, one thread each."""
+        ...
+
     def kernel_mark(self) -> str:
         """A position in the kernel log."""
         ...
@@ -106,8 +120,12 @@ class LinuxSystem:
     STRESS_NG = "/usr/bin/stress-ng"
     JOURNALCTL = "/usr/bin/journalctl"
 
-    def start_stress(self, phase: str, seconds: int, log: Path) -> Process:
+    def start_stress(
+        self, phase: str, seconds: int, log: Path, cpus: list[int] | None = None
+    ) -> Process:
         command = [self.STRESS_NG, *PHASES[phase], "--verify"]
+        if cpus:
+            command += ["--cpu", str(len(cpus)), "--taskset", ",".join(map(str, cpus))]
         command += ["--metrics-brief", "--timeout", f"{seconds}s"]
         with open(log, "w") as out:
             popen = subprocess.Popen(
@@ -155,6 +173,11 @@ def write_status(paths: Paths, status: dict) -> None:
     write_durably(status_file(paths), json.dumps(status))
 
 
+def describe_light(clocks: dict) -> str:
+    """Measured clocks under light load, to show whether the higher ratios were reached."""
+    return ", ".join(f"{n} active: {mhz} MHz" for n, mhz in clocks.items())
+
+
 def describe_settings(settings: dict) -> str:
     """What was under test, in words."""
     ratios = settings["ratios"]
@@ -196,8 +219,34 @@ def temperature(hw: Hardware) -> int:
     return top - min(below)
 
 
-def _counters(hw: Hardware) -> dict[int, tuple[int, int]]:
-    return {c: (hw.read_msr(c, MPERF), hw.read_msr(c, APERF)) for c in hw.cpus()}
+def physical_cpus(hw: Hardware) -> list[int]:
+    """One logical CPU for each physical core."""
+    cores: dict[tuple[int, int], int] = {}
+    for c in hw.cpus():
+        topology = f"/sys/devices/system/cpu/cpu{c}/topology"
+        package = int(hw.read(f"{topology}/physical_package_id"))
+        cores.setdefault((package, int(hw.read(f"{topology}/core_id"))), c)
+    return [cores[key] for key in sorted(cores)]
+
+
+def light_slots(cpus: list[int], ratios: list[int]) -> list[list[int]]:
+    """Which CPUs to load, in turn, so that every core runs at each higher ratio.
+
+    The ratios tested are those above the all-core one, or else 1 and 2 active cores.
+    """
+    cores = len(cpus)
+    counts = [n for n in range(1, cores) if ratios[n - 1] > ratios[-1]]
+    counts = counts or [n for n in (1, 2) if n < cores] or [1]
+    return [
+        [cpus[(start + i) % cores] for i in range(n)]
+        for n in counts
+        for start in range(0, cores, n)
+    ]
+
+
+def _counters(hw: Hardware, cpus: list[int] | None = None) -> dict[int, tuple[int, int]]:
+    cpus = cpus or hw.cpus()
+    return {c: (hw.read_msr(c, MPERF), hw.read_msr(c, APERF)) for c in cpus}
 
 
 def _busy_mhz(base_ratio: int, old: dict, new: dict) -> float:
@@ -250,13 +299,23 @@ def run(
         seconds = minutes * 60
         clocks: list[tuple[float, float]] = []
         total = 0.0
+        light: dict[int, list[float]] = {}  # clock samples per number of loaded cores
+        slots: list[tuple[str, list[int] | None, int]] = []
         for phase in TESTS[test]:
+            if phase != "light":
+                slots.append((phase, None, seconds))
+                continue
+            groups = light_slots(physical_cpus(hw), status["settings"]["ratios"])
+            each = max(MIN_SLOT_S, seconds // len(groups))
+            slots += [(phase, group, each) for group in groups]
+        for phase, loaded, duration in slots:
             status["phase"] = phase
+            status["light_cpus"] = loaded
             log = paths.run / f"stress-{phase}.log"
             write_status(paths, status)  # before the load: it may be what crashes
             start = hw.monotonic()
-            process = system.start_stress(phase, seconds, log)
-            counters = _counters(hw)
+            process = system.start_stress(phase, duration, log, loaded)
+            counters = _counters(hw, loaded)
             while True:
                 heartbeat()
                 hw.sleep(1)
@@ -270,13 +329,18 @@ def run(
                 if now >= limit:
                     raise X99Error(f"temperature reached {now} C (limit {limit} C)")
                 code = process.poll()
-                # Sample the clock only while the first phase is still running.
-                if code is None and phase == TESTS[test][0]:
-                    new = _counters(hw)
-                    clocks.append((elapsed, _busy_mhz(info.base_ratio, counters, new)))
+                # Sample the clock only while the load is still running.
+                if code is None and (loaded or phase == TESTS[test][0]):
+                    new = _counters(hw, loaded)
+                    mhz = _busy_mhz(info.base_ratio, counters, new)
                     counters = new
-                    steady = [mhz for t, mhz in clocks if t > WARMUP_S]
-                    status["avg_mhz"] = round(mean(steady or [mhz for _, mhz in clocks]))
+                    if loaded:
+                        light.setdefault(len(loaded), []).append(mhz)
+                        status["light_mhz"] = {str(n): round(mean(v)) for n, v in light.items()}
+                    else:
+                        clocks.append((elapsed, mhz))
+                        steady = [m for t, m in clocks if t > WARMUP_S]
+                        status["avg_mhz"] = round(mean(steady or [m for _, m in clocks]))
                 errors = [x for x in system.kernel_lines(mark) if MACHINE_CHECK.search(x)]
                 if errors:
                     raise X99Error(f"machine check: {errors[0]}")
@@ -289,10 +353,10 @@ def run(
                         status["state"] = "stopped"
                     elif code != 0:
                         raise X99Error(f"stress-ng failed with exit code {code}")
-                    elif elapsed < seconds - 5:
+                    elif elapsed < duration - min(5, duration / 2):
                         raise X99Error(f"stress-ng ended early, after {elapsed:.0f} s")
                     break
-                if elapsed > seconds + 60:
+                if elapsed > duration + 60:
                     raise X99Error("stress-ng did not stop on time")
                 write_status(paths, status)
             process.kill()  # also ends workers that outlived the parent
@@ -374,7 +438,7 @@ def start(
     minutes: int,
     max_temp: int | None = None,
     paths: Paths = Paths(),
-    test: str = "both",
+    test: str = "all",
 ) -> None:
     if test not in TESTS:
         raise ValidationError(f"test must be one of {tuple(TESTS)}")
@@ -420,7 +484,7 @@ def main() -> None:
     runner = commands.add_parser("run")
     runner.add_argument("--minutes", type=int, required=True)
     runner.add_argument("--max-temp", type=int)
-    runner.add_argument("--test", choices=TESTS, default="both")
+    runner.add_argument("--test", choices=TESTS, default="all")
     commands.add_parser("post")
     args = parser.parse_args()
     if args.command == "post":

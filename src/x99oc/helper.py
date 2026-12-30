@@ -287,7 +287,7 @@ class Helper:
         minutes = _number(args, "minutes", int)
         if minutes not in watchdog.PRESETS_MIN:
             raise ValidationError(f"minutes must be one of {watchdog.PRESETS_MIN}")
-        test = _text(args, "test") or "both"
+        test = _text(args, "test") or "all"
         if test not in watchdog.TESTS:
             raise ValidationError(f"test must be one of {tuple(watchdog.TESTS)}")
         self.stress.start(minutes, _number(args, "max_temp", int), test)

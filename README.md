@@ -28,7 +28,7 @@ crashed after 57, and 42x caused a kernel panic. Your chip will differ.
 - All-core or per-active-core turbo ratios, checked by measuring the clock under load
 - Core and cache voltage offsets
 - Governor, `intel_pstate` mode, turbo, frequency limits and energy bias
-- Stress test (CPU, then cache and memory) that aborts and reverts on high
+- Stress test (CPU, cache and memory, then one or a few cores at a time) that aborts and reverts on high
   temperature, a verification failure or a machine check
 - Apply at boot and after resume, with a boot-loop guard
 - "Revert to stock" restores the values captured before the first change since boot

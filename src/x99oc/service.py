@@ -101,7 +101,10 @@ def _tested(paths: Paths, boot_id: str, ratios: list[int], domains: dict[str, in
         last = watchdog.read_status(paths)
     except OSError:
         return 0
-    passed = last and last.get("state") == "passed" and last.get("test") != "cache"
+    passed = last and last.get("state") == "passed" and last.get("test") not in ("cache", "light")
+    # Ratios that differ by active cores are only tested if the light load ran too.
+    if passed and len(set(ratios)) > 1 and last.get("test") != "all":
+        return 0
     # Only this boot's passes count.
     if not passed or last.get("boot_id") != boot_id or last["settings"]["ratios"] != ratios:
         return 0

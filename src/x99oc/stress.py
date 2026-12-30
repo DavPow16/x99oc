@@ -34,6 +34,10 @@ def summary(status: dict) -> str:
     lines.append(f"peak temperature: {status.get('peak_c')} C")
     clock = f"{status['avg_mhz']} MHz" if status.get("avg_mhz") else "not measured"
     lines.append(f"average clock: {clock}")
+    if status.get("light_cpus") and status["state"] != "passed":
+        lines.append(f"loaded CPUs: {status['light_cpus']}")
+    if status.get("light_mhz"):
+        lines.append(f"light load clock: {watchdog.describe_light(status['light_mhz'])}")
     if status.get("settings"):
         lines.append(f"tested: {watchdog.describe_settings(status['settings'])}")
     if status["state"] == "passed":
@@ -68,7 +72,7 @@ def test_linux(hw: Hardware, args: argparse.Namespace) -> int:
     limit = watchdog.temperature_limit(hw, args.max_temp)
     what = f"{args.ratio}x on all cores" if args.ratio else "the current settings"
     minutes = args.minutes * len(watchdog.TESTS[args.test])
-    print(f"This loads every core for {minutes} min at {what}, limit {limit} C.")
+    print(f"This stresses the CPU for {minutes} min at {what}, limit {limit} C.")
     if args.ratio:
         print("It writes CPU registers to apply the ratio first.")
     if input("Type yes to start: ").strip() != "yes":
@@ -117,7 +121,7 @@ def main() -> int:
     parser.add_argument(
         "--ratio", type=int, choices=range(36, HIGHEST_RATIO + 1), help="apply this all-core first"
     )
-    parser.add_argument("--test", choices=watchdog.TESTS, default="both", help="phases to run")
+    parser.add_argument("--test", choices=watchdog.TESTS, default="all", help="phases to run")
     parser.add_argument("--keep", action="store_true", help="keep --ratio applied after a pass")
     parser.add_argument("--max-temp", type=int, help="abort temperature in C (default 80)")
     parser.add_argument("--stop", action="store_true", help="stop a running test")

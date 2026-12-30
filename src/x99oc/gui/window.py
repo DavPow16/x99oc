@@ -19,7 +19,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..watchdog import DEFAULT_LIMIT_C, HIGHEST_LIMIT_C, PRESETS_MIN
+from ..watchdog import (
+    DEFAULT_LIMIT_C,
+    HIGHEST_LIMIT_C,
+    PRESETS_MIN,
+    TESTS,
+    describe_light,
+)
 from . import confirm
 from .client import Client
 from .graph import Graph
@@ -237,9 +243,11 @@ class MainWindow(QMainWindow):
             self.duration.addItem(f"{minutes} min", minutes)
         self.test = QComboBox()
         for text, value in (
+            ("Everything: CPU, cache, then light load", "all"),
             ("CPU, then cache and memory", "both"),
             ("CPU only", "cpu"),
             ("Cache and memory only", "cache"),
+            ("Light load only (few cores at a time)", "light"),
         ):
             self.test.addItem(text, value)
         self.max_temp = QSpinBox(minimum=30, maximum=HIGHEST_LIMIT_C, suffix=" °C")
@@ -458,12 +466,17 @@ class MainWindow(QMainWindow):
             if last.get("revert"):
                 lines.append(f"Revert: {last['revert']}")
             if "elapsed_s" in last:
-                phases = 2 if last.get("test") == "both" else 1
+                phases = len(TESTS.get(last.get("test"), ("cpu",)))
                 lines.append(f"Ran {last['elapsed_s']} s of {phases * last.get('minutes', 0)} min")
                 if last.get("phase"):
                     lines.append(f"Phase: {last['phase']}")
+                if last.get("light_cpus"):
+                    # After a failure or crash, this points at the weak core.
+                    lines.append("Loaded CPUs: " + ", ".join(map(str, last["light_cpus"])))
                 lines.append(f"Temperature: {last.get('temp_c')} °C, peak {last.get('peak_c')} °C")
                 lines.append(f"Average clock: {last.get('avg_mhz') or 'not measured'} MHz")
+                if last.get("light_mhz"):
+                    lines.append(f"Light load clock: {describe_light(last['light_mhz'])}")
             if last.get("tested"):
                 lines.append(f"Tested: {last['tested']}")
             self.stress_text.setText("\n".join(lines))
