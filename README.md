@@ -18,8 +18,9 @@ but have never been tried. On CPUs other than Haswell-EP the tool does not guess
 how to make new ratios take effect; it applies them, measures the clock and
 reverts if the clock is wrong.
 
-On the test machine, at stock voltage, 41x on all cores passed a 10-minute stress
-test and 42x caused a kernel panic. Your chip will differ.
+On the test machine, at stock voltage, 40x on all cores passed a 2-hour stress
+test (60 minutes CPU, then 60 minutes cache and memory). 41x passed 10 minutes but
+crashed after 57, and 42x caused a kernel panic. Your chip will differ.
 
 ## Features
 
