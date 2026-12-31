@@ -56,6 +56,7 @@ PACKAGE_THERM_STATUS = 0x1B1
 UNFINISHED = ("starting", "running")
 WARMUP_S = 5
 CLOCK_TOLERANCE_MHZ = 50  # half a ratio step
+LOW_CLOCK_SHARE = 0.05  # more than this much of an all-core load below the ratio: not held
 MACHINE_CHECK = re.compile(
     r"\[Hardware Error\]|machine check events logged|machine check exception", re.IGNORECASE
 )
@@ -227,6 +228,20 @@ def describe_settings(settings: dict) -> str:
     return ", ".join(parts)
 
 
+def clock_held(status: dict) -> bool:
+    """Whether the all-core ratio was what ran, apart from brief dips."""
+    return status.get("low_s", 0) <= LOW_CLOCK_SHARE * status.get("sampled_s", 0)
+
+
+def describe_low(status: dict) -> str | None:
+    """How long the all-core load ran below the ratio set."""
+    if not status.get("low_s"):
+        return None
+    ratio = status["settings"]["ratios"][-1]
+    text = f"below {ratio * 100} MHz for {status['low_s']} of {status['sampled_s']} s"
+    return text if clock_held(status) else f"{text}: {ratio}x was NOT held"
+
+
 def tjmax(hw: Hardware) -> int:
     value = (hw.read_msr(0, TEMPERATURE_TARGET) >> 16) & 0xFF
     if not value:
@@ -371,7 +386,7 @@ def run(
                     raise Unstable(f"temperature reached {now} C (limit {limit} C)")
                 code = process.poll()
                 # Sample the clock only while the load is still running.
-                if code is None and (loaded or phase == TESTS[test][0]):
+                if code is None:
                     new = _counters(hw, loaded)
                     mhz = _busy_mhz(info.base_ratio, counters, new)
                     counters = new
@@ -379,9 +394,15 @@ def run(
                         light.setdefault(len(loaded), []).append(mhz)
                         status["light_mhz"] = {str(n): round(mean(v)) for n, v in light.items()}
                     else:
-                        clocks.append((elapsed, mhz))
-                        steady = [m for t, m in clocks if t > WARMUP_S]
-                        status["avg_mhz"] = round(mean(steady or [m for _, m in clocks]))
+                        if elapsed > WARMUP_S:
+                            floor = status["settings"]["ratios"][-1] * 100 - CLOCK_TOLERANCE_MHZ
+                            status["sampled_s"] = status.get("sampled_s", 0) + 1
+                            status["low_s"] = status.get("low_s", 0) + (mhz < floor)
+                        # The average is of the first phase alone.
+                        if phase == TESTS[test][0]:
+                            clocks.append((elapsed, mhz))
+                            steady = [m for t, m in clocks if t > WARMUP_S]
+                            status["avg_mhz"] = round(mean(steady or [m for _, m in clocks]))
                 errors = [x for x in system.kernel_lines(mark) if MACHINE_CHECK.search(x)]
                 if errors:
                     raise Unstable(f"machine check: {errors[0]}")

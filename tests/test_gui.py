@@ -209,6 +209,14 @@ def test_auto_tune_offers_the_ratios_for_fewer_cores(app, window):
     wait(app, lambda: "for 6 cores" in window.tune_text.text())
 
 
+def test_the_stress_tab_says_how_long_the_clock_was_low(app, window):
+    wait(app, lambda: window.system)
+    last = {"state": "passed", "minutes": 1, "elapsed_s": 60, "test": "cpu", "phase": "cpu"}
+    last |= {"low": "below 4100 MHz for 30 of 55 s: 41x was NOT held"}
+    window._show_stress({"active": False, "last": last})
+    assert "Clock below 4100 MHz for 30 of 55 s" in window.stress_text.text()
+
+
 def test_raising_the_current_limit(app, window):
     asked = []
     window.ask = lambda title, text: asked.append(text) or True

@@ -705,6 +705,8 @@ class MainWindow(QMainWindow):
                 avg = last.get("avg_mhz")
                 if avg or last.get("test") != "light":
                     lines.append(f"Average clock: {f'{avg} MHz' if avg else 'not measured'}")
+                if last.get("low"):
+                    lines.append(f"Clock {last['low']}")
                 if last.get("light_mhz"):
                     lines.append(f"Light load clock: {describe_light(last['light_mhz'])}")
             if last.get("tested"):

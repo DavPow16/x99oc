@@ -78,7 +78,7 @@ offset at one ratio, testing each point for 10 minutes per phase and the winner
 for 60. A third goal, run after you have an all-core result, raises the ratios for
 6, 4 and 2 active cores. It counts a ratio only if the measured clock reached it,
 which the test board does only part of the time. You can set the ratio and offset it starts at. A pass counts only if the clock held
-the ratio under load. A point that fails gets more voltage, up to your limit,
+the ratio for at least 95% of the all-core load. A point that fails gets more voltage, up to your limit,
 before it is given up. It **crashes the computer on purpose**: save your work and close everything.
 
 It carries on by itself after a reboot, without a login, and stops at the latest

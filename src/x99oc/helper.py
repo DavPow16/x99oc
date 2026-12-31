@@ -146,6 +146,7 @@ class Helper:
             last = last | {
                 "tested": watchdog.describe_settings(last["settings"]),
                 "unreached": watchdog.describe_unreached(last),
+                "low": watchdog.describe_low(last),
             }
         result["stress"] = {"active": self.stress.active(), "last": last}
         try:

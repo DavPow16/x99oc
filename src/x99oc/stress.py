@@ -41,6 +41,8 @@ def summary(status: dict) -> str:
         lines.append(f"light load clock: {watchdog.describe_light(status['light_mhz'])}")
     if status.get("settings"):
         lines.append(f"tested: {watchdog.describe_settings(status['settings'])}")
+    if low := watchdog.describe_low(status):
+        lines.append(f"clock {low}")
     if warning := watchdog.describe_unreached(status):
         lines.append(warning)
     if status["state"] == "passed":

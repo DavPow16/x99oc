@@ -530,10 +530,8 @@ class Tuner:
             else:
                 # A CPU that holds itself back under all-core load was not tested at
                 # this ratio, however long it survived.
-                ratio = step.ratios[-1] if step.ratios else step.ratio
-                mhz = status["avg_mhz"]
-                if mhz < ratio * 100 - watchdog.CLOCK_TOLERANCE_MHZ:
-                    return "unreached", f"ran at {mhz} MHz on average, not {ratio}x", clocks
+                if not watchdog.clock_held(status):
+                    return "unreached", watchdog.describe_low(status), clocks
             return "pass", None, clocks
         if status["state"] == "stopped":
             return "stopped", None, clocks

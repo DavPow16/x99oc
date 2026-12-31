@@ -212,20 +212,45 @@ def test_a_clock_that_did_not_hold_gets_no_more_voltage():
     assert tried[-2:] == [("validate", 41, 0), ("validate", 40, 0)]
 
 
-def test_a_pass_below_the_ratio_does_not_count(rig, monkeypatch):
-    run = watchdog.run
+def drop_the_clock(hw, system, after):
+    """From `after` seconds into each load, run one ratio low, as a current limit does."""
+    start, sleep = system.start_stress, hw.sleep
+    began = [None]
 
-    def throttled(*args, **kwargs):
-        status = run(*args, **kwargs)
-        status["avg_mhz"] = min(status["avg_mhz"], 4000)
-        return status
+    def start_stress(phase, seconds, log, cpus=None):
+        began[0] = hw.clock
+        return start(phase, seconds, log, cpus)
 
-    monkeypatch.setattr(watchdog, "run", throttled)
+    def throttle(seconds):
+        ratios = hw.active_ratios
+        under_test = system.process is not None and not system.process.killed
+        if under_test and hw.loaded and hw.clock - began[0] >= after and ratios[0] > 40:
+            hw.active_ratios = [r - 1 for r in ratios]
+            sleep(seconds)
+            hw.active_ratios = ratios
+        else:
+            sleep(seconds)
+
+    system.start_stress, hw.sleep = start_stress, throttle
+
+
+def test_a_clock_that_drops_late_in_a_test_does_not_count(rig, hw):
+    drop_the_clock(hw, rig.system, after=500)  # one sixth of each 10 minute phase
     rig.tuner().start(ratio_plan(offset_limit_mv=10))
     record = rig.run_until_over()
     assert results(record)[1] == (41, 0, "unreached")
+    assert "was NOT held" in record["history"][1]["reason"]
     assert record["result"] == [40, 0]
     assert [h["offset_mv"] for h in record["history"] if h["ratio"] == 41] == [0]
+
+
+def test_a_brief_dip_is_reported_and_allowed(hw, paths):
+    system = FakeSystem(hw)
+    apply(hw, Request([41]), paths)
+    drop_the_clock(hw, system, after=58)
+    status = watchdog.run(hw, system, 1, paths=paths)
+    assert status["low_s"] and watchdog.clock_held(status)
+    assert "NOT held" not in watchdog.describe_low(status)
 
 
 def test_stopped_entries_are_ignored():
